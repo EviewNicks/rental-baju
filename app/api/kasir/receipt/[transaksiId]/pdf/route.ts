@@ -72,14 +72,15 @@ export async function GET(_request: NextRequest, { params }: RouteParams) {
     
     // Generate professional PDF receipt
     const pdfBuffer = await professionalReceiptService.generateProfessionalReceiptPDF(transaksi)
-    const filename = `professional-receipt-${transaksi.kode}.pdf`
+    const filename = `struk-${transaksi.kode}.pdf`
 
-    // Return PDF with appropriate headers
+    // Return PDF with appropriate headers (inline preview, proper .pdf filename for Ctrl+S)
     return new NextResponse(new Uint8Array(pdfBuffer), {
       status: 200,
       headers: {
         'Content-Type': 'application/pdf',
-        'Content-Disposition': `inline; filename="${filename}"`,
+        'Content-Length': String(pdfBuffer.length),
+        'Content-Disposition': `inline; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
         'Cache-Control': 'no-cache, no-store, must-revalidate',
         'Pragma': 'no-cache',
         'Expires': '0'

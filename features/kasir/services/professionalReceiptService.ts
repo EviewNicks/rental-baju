@@ -47,9 +47,9 @@ interface GroupedItem {
  * Generates professional PDF receipts with table layout, logo, and comprehensive transaction details
  */
 export class ProfessionalReceiptService {
-  // PDF configuration constants for professional layout (LANDSCAPE)
-  private readonly PDF_WIDTH_MM = 200 // 20cm width (HVS paper format - landscape)
-  private readonly PDF_HEIGHT_MM = 140 // 14cm height (HVS paper format - landscape)
+  // PDF configuration constants (A4 PORTRAIT for continuous-form printer, content anchored to top)
+  private readonly PDF_WIDTH_MM = 210 // A4 width
+  private readonly PDF_HEIGHT_MM = 297 // A4 height
   private readonly MARGIN = 4 // 4mm left & right margin for cut paper
   private readonly TOP_MARGIN = 1 // Ultra-tight 1mm top margin
   private readonly HEADER_HEIGHT = 40
@@ -58,18 +58,18 @@ export class ProfessionalReceiptService {
   private readonly HEADER_FONT_SIZE = 12
   private readonly TITLE_FONT_SIZE = 14
   private readonly BOTTOM_MARGIN = 2 // Space reserved at bottom of page
-  private readonly MAX_Y = 138 // Maximum Y position before adding new page (PDF_HEIGHT_MM - BOTTOM_MARGIN)
+  private readonly MAX_Y = 285 // Maximum Y position before adding new page (PDF_HEIGHT_MM - bottom safety)
 
   // Font configuration - SINGLE SOURCE OF TRUTH
   // Options: 'helvetica', 'times', 'courier'
   private readonly FONT_FAMILY = 'courier' // Easy to change for different fonts
 
-  // Table column configuration for professional layout (total width = 192mm = 200mm - 2*4mm margin)
+  // Table column configuration (total width = 202mm = 210mm - 2*4mm margin)
   private readonly TABLE_COLUMNS: TableColumn[] = [
     { header: 'No', width: 12, align: 'center' },
-    { header: 'Kode Product', width: 32, align: 'left' }, // Universal product code for all products
-    { header: 'Kode Sarung', width: 32, align: 'left' }, // Sarung product code from linkedSarung
-    { header: 'Size & Qty', width: 58, align: 'left' }, // Combined size and quantity (e.g., "M(1), L(2)")
+    { header: 'Kode Product', width: 34, align: 'left' }, // Universal product code for all products
+    { header: 'Kode Sarung', width: 34, align: 'left' }, // Sarung product code from linkedSarung
+    { header: 'Size & Qty', width: 64, align: 'left' }, // Combined size and quantity (e.g., "M(1), L(2)")
     { header: '@Harga', width: 28, align: 'right' },
     { header: 'Total Harga', width: 30, align: 'right' },
   ]
@@ -91,7 +91,7 @@ export class ProfessionalReceiptService {
 
       // Create jsPDF instance with 140x200mm dimensions (14x20cm HVS paper)
       const doc = new jsPDF({
-        orientation: 'landscape',
+        orientation: 'portrait',
         unit: 'mm',
         format: [this.PDF_WIDTH_MM, this.PDF_HEIGHT_MM],
       })
@@ -569,7 +569,7 @@ export class ProfessionalReceiptService {
     ]
 
     // Draw each bullet point with proper spacing and text wrapping
-    const maxWidth = 131 // Expanded width to utilize left area up to financial summary
+    const maxWidth = 141 // Expanded width to utilize left area up to financial summary
     const lineSpacing = 4 // Spacing between bullet points
 
     for (const point of keteranganPoints) {
