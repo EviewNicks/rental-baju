@@ -50,27 +50,28 @@ export class ProfessionalReceiptService {
   // PDF configuration constants for professional layout (LANDSCAPE)
   private readonly PDF_WIDTH_MM = 200 // 20cm width (HVS paper format - landscape)
   private readonly PDF_HEIGHT_MM = 140 // 14cm height (HVS paper format - landscape)
-  private readonly MARGIN = 10
+  private readonly MARGIN = 4 // 4mm left & right margin for cut paper
+  private readonly TOP_MARGIN = 1 // Ultra-tight 1mm top margin
   private readonly HEADER_HEIGHT = 40
   private readonly TABLE_ROW_HEIGHT = 8
   private readonly FONT_SIZE = 9
   private readonly HEADER_FONT_SIZE = 12
   private readonly TITLE_FONT_SIZE = 14
-  private readonly BOTTOM_MARGIN = 10 // Space reserved at bottom of page
-  private readonly MAX_Y = 130 // Maximum Y position before adding new page (PDF_HEIGHT_MM - BOTTOM_MARGIN)
+  private readonly BOTTOM_MARGIN = 2 // Space reserved at bottom of page
+  private readonly MAX_Y = 138 // Maximum Y position before adding new page (PDF_HEIGHT_MM - BOTTOM_MARGIN)
 
   // Font configuration - SINGLE SOURCE OF TRUTH
   // Options: 'helvetica', 'times', 'courier'
   private readonly FONT_FAMILY = 'courier' // Easy to change for different fonts
 
-  // Table column configuration for professional layout - UPDATED FOR SMART GROUPING
+  // Table column configuration for professional layout (total width = 192mm = 200mm - 2*4mm margin)
   private readonly TABLE_COLUMNS: TableColumn[] = [
     { header: 'No', width: 12, align: 'center' },
-    { header: 'Kode Product', width: 30, align: 'left' }, // Universal product code for all products
-    { header: 'Kode Sarung', width: 30, align: 'left' }, // Sarung product code from linkedSarung
-    { header: 'Size & Qty', width: 50, align: 'left' }, // UPDATED: Combined size and quantity (e.g., "M(1), L(2)")
-    { header: '@Harga', width: 25, align: 'right' },
-    { header: 'Total Harga', width: 28, align: 'right' },
+    { header: 'Kode Product', width: 32, align: 'left' }, // Universal product code for all products
+    { header: 'Kode Sarung', width: 32, align: 'left' }, // Sarung product code from linkedSarung
+    { header: 'Size & Qty', width: 58, align: 'left' }, // Combined size and quantity (e.g., "M(1), L(2)")
+    { header: '@Harga', width: 28, align: 'right' },
+    { header: 'Total Harga', width: 30, align: 'right' },
   ]
 
   /**
@@ -99,11 +100,11 @@ export class ProfessionalReceiptService {
       doc.setFont(this.FONT_FAMILY)
       doc.setFontSize(this.FONT_SIZE)
 
-      let y = this.MARGIN
+      let y = this.TOP_MARGIN
 
       // Add all sections with error handling and position tracking
       y = await this.addCompleteHeader(doc, transactionData, y)
-      y = this.addItemsTable(doc, transactionData.items, transactionData.kode, y + 2) // Small spacing before table
+      y = this.addItemsTable(doc, transactionData.items, transactionData.kode, y)
       // Horizontal alignment: Keterangan (left) and Financial Summary (right) on same level
       // Store the Y position after table for both sections to use the same starting point
       const afterTableY = y // Add consistent spacing after table for both sections
@@ -149,7 +150,7 @@ export class ProfessionalReceiptService {
     transactionData: TransactionDetail,
     y: number,
   ): Promise<number> {
-    const currentY = y + 2 // Reduced padding from top margin
+    const currentY = y // Flush with top 2mm margin
 
     // LEFT SIDE: Logo and Store Information
     // Try to load and add logo in top-left corner
@@ -199,9 +200,9 @@ export class ProfessionalReceiptService {
     doc.text(`Kode Transaksi: ${transactionData.kode}`, leftMarginX, currentLeftY)
     const kasirY = currentLeftY + 4
 
-    // RIGHT SIDE: Transaction Information (aligned with logo top)
-    const rightX = this.PDF_WIDTH_MM - this.MARGIN - 5 // Almost at right margin
-    const rightY = currentY + 4 // Align with logo top
+    // RIGHT SIDE: Transaction Information (aligned with logo top, flush to right margin)
+    const rightX = this.PDF_WIDTH_MM - this.MARGIN // Flush with right 2mm margin
+    const rightY = currentY + 3 // Baseline aligned with logo top
 
     // Set font for transaction info (no more "PENAWARAN PENJUALAN" title)
     doc.setFont(this.FONT_FAMILY, 'normal')
@@ -266,8 +267,8 @@ export class ProfessionalReceiptService {
     }
 
     // Calculate final Y position (use the maximum of left and right sides)
-    const leftFinalY = kasirY + 5 // Left side final position (after transaction code and kasir)
-    const rightFinalY = rightY + tableData.length * rowHeight + 5 // Add spacing after transaction table
+    const leftFinalY = kasirY + 2 // Left side final position (after transaction code and kasir)
+    const rightFinalY = rightY + tableData.length * rowHeight + 2 // Compact spacing after transaction table
 
     return Math.max(leftFinalY, rightFinalY)
   }
@@ -388,7 +389,7 @@ export class ProfessionalReceiptService {
     y: number,
   ): number {
     const startX = this.MARGIN
-    const currentY = y - 8 // Reduced spacing before table (was +10, now +5)
+    const currentY = y
 
     // STEP 1: Group items by product + sarung combination
     const groupedItems = this.groupItemsByProductAndSarung(items)
@@ -440,8 +441,10 @@ export class ProfessionalReceiptService {
    * @returns New Y position after financial summary
    */
   private addFinancialSummary(doc: jsPDF, data: TransactionDetail, y: number): number {
-    const rightX = this.PDF_WIDTH_MM - this.MARGIN - 50 // Position from right side
-    let currentY = y // Use the same Y position as signature section for horizontal alignment
+    const summaryWidth = 55 // Width of financial summary section
+    const rightValueX = this.PDF_WIDTH_MM - this.MARGIN // Flush with right 2mm margin
+    const rightX = rightValueX - summaryWidth // Left edge of financial summary section
+    let currentY = y // Use the same Y position as keterangan section for horizontal alignment
 
     // Set font for financial summary
     doc.setFont(this.FONT_FAMILY, 'normal')
@@ -468,9 +471,7 @@ export class ProfessionalReceiptService {
       typeof data.totalHarga === 'number' ? data.totalHarga : data.totalHarga.toNumber()
 
     // Display financial breakdown with justify-between layout
-    const summaryWidth = 45 // Width of the financial summary section (same as separator line)
     const leftLabelX = rightX // Left position for labels
-    const rightValueX = rightX + summaryWidth // Right position for values (aligned with separator end)
 
     // Sub Total
     doc.text('Sub Total:', leftLabelX, currentY, { align: 'left' })
@@ -568,7 +569,7 @@ export class ProfessionalReceiptService {
     ]
 
     // Draw each bullet point with proper spacing and text wrapping
-    const maxWidth = 125 // Expanded width to utilize more left area space (was 85)
+    const maxWidth = 131 // Expanded width to utilize left area up to financial summary
     const lineSpacing = 4 // Spacing between bullet points
 
     for (const point of keteranganPoints) {
@@ -641,7 +642,7 @@ export class ProfessionalReceiptService {
     }
 
     // Process all content together
-    const maxWidth = 110 // Expanded width to utilize more left area space
+    const maxWidth = 130 // Expanded width to utilize left area
     const lineSpacing = 3.5 // Spacing between note lines
 
     for (const contentLine of allNoteContent) {
@@ -884,9 +885,9 @@ export class ProfessionalReceiptService {
         console.log(`Added page ${currentPage} for table continuation`)
 
         // Reset Y position and draw header on new page
-        currentY = this.MARGIN
+        currentY = this.TOP_MARGIN
         currentY = drawTableHeader(currentY)
-        currentTableStartY = this.MARGIN
+        currentTableStartY = this.TOP_MARGIN
         rowsOnCurrentPage.length = 0 // Reset row tracking
       }
 
