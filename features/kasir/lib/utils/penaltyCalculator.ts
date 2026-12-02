@@ -83,9 +83,253 @@ export class PenaltyCalculator {
   private static readonly LOST_ITEM_PENALTY_DAYS = 30 // Equivalent to 30 days penalty
   private static readonly MAX_PENALTY_DAYS = 365 // Maximum penalty days per item
 
-  // New flat penalty system
-  private static readonly FLAT_LATE_PENALTY = 20000 // IDR 20,000 flat penalty for late returns
+  // Late return daily penalty rates (uncapped, per unit per late day)
+  private static readonly FLAT_LATE_PENALTY = 20000 // IDR 20,000 per unit per late day (Set Baju + Sarung pairing)
+  private static readonly SINGLE_ITEM_LATE_PENALTY = 10000 // IDR 10,000 per unit per late day (Baju saja, Sarung saja, Aksesoris)
+  private static readonly ACCESSORY_LATE_PENALTY = 10000 // Alias for single-item/accessory rate (backward compatibility)
   private static readonly ENABLE_MANUAL_PRICING = true // Enable manual pricing system
+
+  // Accessory categories (for clear UI/receipt labeling; same Rp 10.000/day/unit rate as other single items)
+  private static readonly ACCESSORY_CATEGORY_IDS = new Set<string>([
+    'c7aa86ab-0296-4ca9-a8bb-0d15d10cbca9', // gamis-anak (bando, gelang, kalung, anting, songkok, dll.)
+  ])
+  private static readonly ACCESSORY_CATEGORY_NAMES = new Set<string>([
+    'gamis-anak',
+    'accessories',
+    'aksesoris',
+  ])
+
+  /**
+   * Determine the late return daily rate tier for a transaction item.
+   *
+   * Business Rules (Symmetric Piece-Based):
+   * - Paired sarung bonus (`isPairedSarung === true` in kondisiAwal): Rp 0 (exempt — included in parent's Rp 20.000 set rate)
+   * - Complete set (`linkedSarung` present in kondisiAwal or `hasLinkedSarung === true`, i.e. Baju + Sarung pairing): Rp 20.000/day/unit
+   * - Single item (Baju saja tanpa sarung pairing, Sarung/Songket saja, Aksesoris): Rp 10.000/day/unit
+   */
+  static getLatePenaltyTier(
+    item: {
+      categoryId?: string | null
+      categoryName?: string | null
+      categoryType?: string | null
+      kondisiAwal?: string | null
+      hasLinkedSarung?: boolean
+    },
+    pairedSetDailyRate: number = this.FLAT_LATE_PENALTY,
+    singleItemDailyRate: number = this.SINGLE_ITEM_LATE_PENALTY,
+  ): {
+    tier: 'paired_sarung' | 'paired_set' | 'accessory' | 'single_item'
+    dailyRate: number
+    isExempt: boolean
+    isAccessory: boolean
+    isPairedSet: boolean
+    label: string
+    reason?: string
+  } {
+    const parsed = item.kondisiAwal ? parseKondisiAwalEnhanced(item.kondisiAwal) : null
+
+    // 1. Paired sarung bonus row -> Rp 0 (already counted in parent garment's Rp 20.000 set rate)
+    if (parsed?.isPairedSarung) {
+      return {
+        tier: 'paired_sarung',
+        dailyRate: 0,
+        isExempt: true,
+        isAccessory: false,
+        isPairedSet: false,
+        label: 'Sarung pairing',
+        reason: 'Sarung pairing (bebas denda terlambat)',
+      }
+    }
+
+    // 2. Complete set (Baju + Sarung pairing) -> Rp 20.000/day/unit
+    const hasPairing = Boolean(
+      item.hasLinkedSarung || parsed?.linkedSarung?.productSizeId || parsed?.linkedSarung?.productId,
+    )
+    if (hasPairing) {
+      return {
+        tier: 'paired_set',
+        dailyRate: pairedSetDailyRate,
+        isExempt: false,
+        isAccessory: false,
+        isPairedSet: true,
+        label: 'Set Baju + Sarung',
+        reason: `Set Baju + Sarung (Rp ${pairedSetDailyRate.toLocaleString('id-ID')}/hari/unit)`,
+      }
+    }
+
+    // 3. Single items -> Rp 10.000/day/unit (Aksesoris, Sarung/Songket saja, atau Baju saja tanpa sarung)
+    const normalizedName = item.categoryName?.toLowerCase().trim() || ''
+    const isAccessoryCategory =
+      (item.categoryId && this.ACCESSORY_CATEGORY_IDS.has(item.categoryId)) ||
+      (normalizedName &&
+        (this.ACCESSORY_CATEGORY_NAMES.has(normalizedName) ||
+          normalizedName.includes('accesor') ||
+          normalizedName.includes('aksesor'))) ||
+      item.categoryType === 'accessories_universal'
+
+    if (isAccessoryCategory) {
+      return {
+        tier: 'accessory',
+        dailyRate: singleItemDailyRate,
+        isExempt: false,
+        isAccessory: true,
+        isPairedSet: false,
+        label: 'Aksesoris',
+        reason: `Aksesoris (Rp ${singleItemDailyRate.toLocaleString('id-ID')}/hari/unit)`,
+      }
+    }
+
+    const isStandaloneSarung =
+      item.categoryType === 'accessories_age_based' ||
+      normalizedName === 'sarung' ||
+      normalizedName === 'sarung-premium' ||
+      normalizedName === 'songket'
+
+    const singleLabel = isStandaloneSarung ? 'Sarung saja' : 'Baju saja'
+    return {
+      tier: 'single_item',
+      dailyRate: singleItemDailyRate,
+      isExempt: false,
+      isAccessory: false,
+      isPairedSet: false,
+      label: singleLabel,
+      reason: `${singleLabel} (Rp ${singleItemDailyRate.toLocaleString('id-ID')}/hari/unit)`,
+    }
+  }
+
+  /**
+   * Single Source of Truth for Return Session Penalty Calculation (Frontend Preview & Backend Persistence)
+   *
+   * Business Rules:
+   * - Late days: WITA (UTC+8) calendar date comparison (H+0 = 0, H+1 = 1, uncapped)
+   * - Late penalty per item:
+   *     • Set Baju + Sarung pairing (`linkedSarung` present): Rp 20.000 × lateDays × totalReturnedQty
+   *     • Single item (Baju saja tanpa sarung, Sarung/Songket saja, Aksesoris): Rp 10.000 × lateDays × totalReturnedQty
+   *     • Paired sarung bonus (`isPairedSarung=true`): Rp 0
+   * - Condition penalty per item: sum(conditionCategory === 'BAIK' ? 0 : (manualPrice || 0) * jumlahKembali)
+   * - Multi-condition splits on the same item aggregate returnedQty so late penalty is never double-counted
+   */
+  static calculateReturnSessionPenalties(
+    items: Array<{
+      itemId: string
+      productName: string
+      categoryId?: string | null
+      categoryName?: string | null
+      categoryType?: string | null
+      kondisiAwal?: string | null
+      hasLinkedSarung?: boolean
+      conditions: Array<{
+        kondisiAkhir: string
+        jumlahKembali: number
+        conditionCategory?: string
+        useManualPricing?: boolean
+        manualPrice?: number
+      }>
+    }>,
+    expectedReturnDate: Date,
+    actualReturnDate: Date = new Date(),
+    options?: {
+      applyLatePenalty?: boolean
+      dailyLateRate?: number
+      singleItemDailyLateRate?: number
+      accessoryDailyLateRate?: number
+    },
+  ): {
+    totalPenalty: number
+    totalLatePenalty: number
+    totalConditionPenalty: number
+    isLateReturn: boolean
+    lateDays: number
+    dailyLateRate: number
+    singleItemDailyLateRate: number
+    accessoryDailyLateRate: number
+    items: Array<{
+      itemId: string
+      productName: string
+      returnedQty: number
+      lateDays: number
+      dailyLateRate: number
+      isAccessory: boolean
+      isPairedSet: boolean
+      tierLabel: string
+      isExemptFromLatePenalty: boolean
+      exemptReason?: string
+      latePenalty: number
+      conditionPenalty: number
+      totalPenalty: number
+    }>
+  } {
+    const applyLatePenalty = options?.applyLatePenalty !== false
+    const dailyLateRate = options?.dailyLateRate ?? this.FLAT_LATE_PENALTY
+    const singleItemDailyLateRate =
+      options?.singleItemDailyLateRate ??
+      options?.accessoryDailyLateRate ??
+      this.SINGLE_ITEM_LATE_PENALTY
+
+    // Normalize to WITA (UTC+8) calendar date so Frontend (Makassar) & Backend (Netlify UTC)
+    // always compute identical lateDays at every hour of the day; uncapped lateDays.
+    const WITA_OFFSET_MS = 8 * 60 * 60 * 1000
+    const toWitaDayMs = (d: Date): number => {
+      const shifted = new Date(d.getTime() + WITA_OFFSET_MS)
+      return Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate())
+    }
+    const timeDiff = toWitaDayMs(actualReturnDate) - toWitaDayMs(expectedReturnDate)
+    const lateDays = Math.max(0, Math.floor(timeDiff / (1000 * 60 * 60 * 24)))
+    const isLateReturn = lateDays > 0
+
+    let totalLatePenalty = 0
+    let totalConditionPenalty = 0
+
+    const itemResults = items
+      .map((item) => {
+        const returnedQty = item.conditions.reduce((sum, c) => sum + (c.jumlahKembali || 0), 0)
+        if (returnedQty <= 0) return null
+
+        const conditionPenalty = item.conditions.reduce((sum, c) => {
+          const qty = c.jumlahKembali || 0
+          if (qty <= 0 || c.conditionCategory === 'BAIK') return sum
+          return sum + (c.manualPrice || 0) * qty
+        }, 0)
+
+        const tierInfo = this.getLatePenaltyTier(item, dailyLateRate, singleItemDailyLateRate)
+        const latePenalty =
+          applyLatePenalty && isLateReturn && !tierInfo.isExempt
+            ? tierInfo.dailyRate * lateDays * returnedQty
+            : 0
+
+        totalLatePenalty += latePenalty
+        totalConditionPenalty += conditionPenalty
+
+        return {
+          itemId: item.itemId,
+          productName: item.productName,
+          returnedQty,
+          lateDays,
+          dailyLateRate: tierInfo.dailyRate,
+          isAccessory: tierInfo.isAccessory,
+          isPairedSet: tierInfo.isPairedSet,
+          tierLabel: tierInfo.label,
+          isExemptFromLatePenalty: tierInfo.isExempt,
+          exemptReason: tierInfo.reason,
+          latePenalty,
+          conditionPenalty,
+          totalPenalty: latePenalty + conditionPenalty,
+        }
+      })
+      .filter((r): r is NonNullable<typeof r> => r !== null)
+
+    return {
+      totalPenalty: totalLatePenalty + totalConditionPenalty,
+      totalLatePenalty,
+      totalConditionPenalty,
+      isLateReturn,
+      lateDays,
+      dailyLateRate,
+      singleItemDailyLateRate,
+      accessoryDailyLateRate: singleItemDailyLateRate,
+      items: itemResults,
+    }
+  }
 
   /**
    * Calculate penalty for late return based on dates

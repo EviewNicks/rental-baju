@@ -770,41 +770,21 @@ export class UnifiedReturnService {
         cachedTransaction ||
         (await this.transaksiService.getTransaksiForPenaltyCalculation(transaksiId))
 
-      // ✅ TASK 7: Check for pairing items to use pairing-aware penalty calculation
-      // Requirements: 5.1, 5.2, 5.3, 5.4, 5.5
-      // Use the cached transaction (TransaksiForValidation) which has all required fields
+      // ✅ M1-M3 SINGLE SOURCE OF TRUTH: Unified return session penalty calculation
+      // Formula: Rp 20.000 × lateDays × returnedQty (uncapped) for non-accessory items
+      // + manualPrice × jumlahKembali for non-BAIK conditions.
+      // Handles pairing items, multi-condition splits, and accessory exemptions consistently with Frontend.
       const fullTransaction =
         cachedTransaction || (await this.transaksiService.getTransaksiForValidation(transaksiId))
 
-      const hasPairingItems = request.items.some((returnItem) => {
-        const transactionItem = fullTransaction.items.find(
-          //eslint-disable-next-line @typescript-eslint/no-explicit-any
-          (item: any) => item.id === returnItem.itemId,
-        )
-        if (!transactionItem) return false
+      const hasUnifiedOrManualPricing = request.items.some((item) =>
+        item.conditions.some(
+          (condition) => 'conditionCategory' in condition || 'manualPrice' in condition,
+        ),
+      )
 
-        // Convert to TransactionItem format for pairing check
-        const transactionItemForPairing: TransactionItem = {
-          id: transactionItem.id,
-          kondisiAwal: transactionItem.kondisiAwal || null,
-          jumlahDiambil: transactionItem.jumlahDiambil || 0,
-          produk: {
-            id: transactionItem.produk.id,
-            name: transactionItem.produk.name,
-            code: transactionItem.produk.code || '',
-          },
-        }
-
-        return PairingReturnValidator.isItemPaired(returnItem.itemId, [transactionItemForPairing])
-      })
-
-      // ✅ TASK 7: Use pairing-aware penalty calculation if pairing items detected
-      if (hasPairingItems) {
-        // Use the cached transaction (TransaksiForValidation) which has all required fields
-        const fullTransaction =
-          cachedTransaction || (await this.transaksiService.getTransaksiForValidation(transaksiId))
-
-        const itemsForPairingCalculation = request.items.flatMap((returnItem) => {
+      if (hasUnifiedOrManualPricing) {
+        const sessionItems = request.items.map((returnItem) => {
           const transactionItem = fullTransaction.items.find(
             //eslint-disable-next-line @typescript-eslint/no-explicit-any
             (item: any) => item.id === returnItem.itemId,
@@ -813,158 +793,95 @@ export class UnifiedReturnService {
             throw new Error(`Item dengan ID ${returnItem.itemId} tidak ditemukan`)
           }
 
-          return returnItem.conditions.map((condition) => ({
-            id: `${returnItem.itemId}-${condition.kondisiAkhir}`,
+          // Category may be a Prisma Category object ({ id, name, type }) or string
+          //eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const rawCategory = transactionItem.produk.category as any
+          const categoryId = typeof rawCategory === 'object' ? rawCategory?.id : undefined
+          const categoryName =
+            typeof rawCategory === 'object' ? rawCategory?.name : typeof rawCategory === 'string' ? rawCategory : undefined
+          const categoryType = typeof rawCategory === 'object' ? rawCategory?.type : undefined
+
+          return {
             itemId: returnItem.itemId,
-            kondisiAwal: transactionItem.kondisiAwal || null,
             productName: transactionItem.produk.name,
+            categoryId,
+            categoryName,
+            categoryType,
+            kondisiAwal: transactionItem.kondisiAwal || null,
+            conditions: returnItem.conditions.map((condition) => ({
+              kondisiAkhir: condition.kondisiAkhir,
+              jumlahKembali: condition.jumlahKembali,
+              conditionCategory: condition.conditionCategory || 'BAIK',
+              useManualPricing: condition.useManualPricing || false,
+              manualPrice: condition.manualPrice || 0,
+            })),
+          }
+        })
+
+        const sessionResult = PenaltyCalculator.calculateReturnSessionPenalties(
+          sessionItems,
+          fullTransaction.tglSelesai || new Date(),
+          actualReturnDate,
+          {
+            applyLatePenalty: request.applyFlatLatePenalty !== false,
+            dailyLateRate: request.customLatePenalty,
+          },
+        )
+
+        return {
+          totalPenalty: sessionResult.totalPenalty,
+          totalLateDays: sessionResult.lateDays,
+          totalLatePenalty: sessionResult.totalLatePenalty,
+          totalConditionPenalty: sessionResult.totalConditionPenalty,
+          itemPenalties: sessionResult.items.map((item) => ({
+            itemId: item.itemId,
+            productName: item.productName,
             expectedReturnDate: fullTransaction.tglSelesai || new Date(),
             actualReturnDate,
-            kondisiAkhir: condition.kondisiAkhir,
-            quantity: condition.jumlahKembali,
-            modalAwal: condition.modalAwal || Number(transactionItem.produk.modalAwal),
-            penaltyRate: 0.1, // 10% default penalty rate
-          }))
-        })
-
-        const pairingResult = PenaltyCalculator.calculatePairingAwareTransactionPenalties(
-          itemsForPairingCalculation,
-          {
-            applyFlatLatePenalty: request.applyFlatLatePenalty !== false,
-            customLatePenalty: request.customLatePenalty,
-          },
-        )
-
-        return {
-          totalPenalty: pairingResult.totalPenalty,
-          totalLateDays: pairingResult.itemPenalties[0]?.lateDays || 0,
-          itemPenalties: pairingResult.itemPenalties.map(
-            (penalty: ReturnType<typeof PenaltyCalculator.calculatePairingPenalty>) => {
-              // Find the corresponding transaction item to get productName
-              const correspondingItem = itemsForPairingCalculation.find(
-                (item) => item.itemId === penalty.jasItemId,
-              )
-
-              return {
-                itemId: penalty.jasItemId,
-                productName: correspondingItem?.productName || 'Unknown Product',
-                expectedReturnDate: fullTransaction.tglSelesai || new Date(),
-                actualReturnDate,
-                lateDays: penalty.lateDays,
-                dailyPenaltyRate: 20000,
-                modalAwal: correspondingItem?.modalAwal || 0,
-                totalPenalty: penalty.totalPenalty,
-                reasonCode: penalty.isLate ? 'late' : 'on_time',
-                description: penalty.description,
-              }
-            },
-          ),
-          summary: {
-            onTimeItems: pairingResult.summary.onTimeItems,
-            lateItems: pairingResult.summary.lateItems,
-            damagedItems: pairingResult.summary.pairedItems, // Map pairedItems to damagedItems for compatibility
-            lostItems: 0, // Not available in pairing summary
-          },
-        }
-      }
-
-      // Check if request has manual pricing
-      const hasManualPricing = request.items.some((item) =>
-        item.conditions.some(
-          (condition) => 'conditionCategory' in condition && 'manualPrice' in condition,
-        ),
-      )
-
-      // ✅ FIX: HILANG items should use Enhanced Calculator with manual pricing
-      // Removed hasHilangConditions check - HILANG should go through enhanced path
-      // This ensures manualPrice (user input) is used instead of modalAwal (product cost)
-
-      // Use enhanced calculation for all manual pricing (including HILANG)
-      if (hasManualPricing) {
-        // Enhanced penalty calculation for manual pricing
-        const itemsForEnhancedCalculation = request.items.flatMap((returnItem) => {
-          const transactionItem = transaction.items.find(
-            //eslint-disable-next-line @typescript-eslint/no-explicit-any
-            (item: any) => item.id === returnItem.itemId,
-          )
-          if (!transactionItem) {
-            throw new Error(`Item dengan ID ${returnItem.itemId} tidak ditemukan`)
-          }
-
-          return returnItem.conditions.map((condition) => ({
-            id: `${returnItem.itemId}-${condition.kondisiAkhir}`,
-            productName: transactionItem.produk.name,
-            expectedReturnDate: transaction.tglSelesai || new Date(),
-            actualReturnDate,
-            conditionCategory: condition.conditionCategory || 'BAIK',
-            manualPrice: condition.manualPrice || 0,
-            quantity: condition.jumlahKembali,
-            useManualPricing: condition.useManualPricing || false,
-            modalAwal:
-              condition.modalAwal ||
-              condition.manualPrice ||
-              Number(transactionItem.produk.modalAwal),
-          }))
-        })
-
-        const enhancedResult = PenaltyCalculator.calculateEnhancedTransactionPenalties(
-          itemsForEnhancedCalculation,
-          {
-            applyFlatLatePenalty: request.applyFlatLatePenalty !== false,
-            customLatePenalty: request.customLatePenalty,
-          },
-        )
-
-        // ✅ FIX: Use first item's lateDays instead of summing across items
-        // All items in a transaction have the same expected/actual return dates,
-        // so they all have the same late days. Summing them gives wrong total.
-        // Example: 2 items × 9 days = 18 days ❌ Should be just 9 days ✅
-        return {
-          totalPenalty: enhancedResult.totalPenalty,
-          totalLateDays: enhancedResult.itemPenalties[0]?.lateDays || 0, // ✅ Use first item's late days
-          itemPenalties: enhancedResult.itemPenalties.map((penalty) => ({
-            itemId: penalty.itemId,
-            productName: penalty.productName,
-            expectedReturnDate: transaction.tglSelesai || new Date(),
-            actualReturnDate,
-            lateDays: penalty.lateDays,
-            dailyPenaltyRate: 20000,
+            lateDays: item.lateDays,
+            dailyPenaltyRate: item.dailyLateRate,
             modalAwal: undefined,
-            totalPenalty: penalty.totalPenalty,
-            reasonCode: penalty.isLate ? 'late' : 'on_time',
-            description: penalty.description,
+            totalPenalty: item.totalPenalty,
+            latePenalty: item.latePenalty,
+            conditionPenalty: item.conditionPenalty,
+            reasonCode: item.conditionPenalty > 0 ? 'damaged' : item.latePenalty > 0 ? 'late' : 'on_time',
+            description: item.isExemptFromLatePenalty
+              ? item.exemptReason || 'Bebas denda terlambat'
+              : item.latePenalty > 0
+                ? `Terlambat ${item.lateDays} hari (${item.returnedQty} unit × ${item.lateDays} hari × Rp ${item.dailyLateRate.toLocaleString('id-ID')})`
+                : 'Tepat waktu',
           })),
           summary: {
-            onTimeItems: enhancedResult.summary.onTimeItems,
-            lateItems: enhancedResult.summary.lateItems,
-            damagedItems: enhancedResult.summary.manuallyPricedItems,
+            onTimeItems: sessionResult.items.filter((i) => i.latePenalty === 0).length,
+            lateItems: sessionResult.items.filter((i) => i.latePenalty > 0).length,
+            damagedItems: sessionResult.items.filter((i) => i.conditionPenalty > 0).length,
             lostItems: 0,
           },
-        }
-      } else {
-        // Standard penalty calculation
-        const itemsForCalculation = request.items.flatMap((returnItem) => {
-          const transactionItem = transaction.items.find(
-            //eslint-disable-next-line @typescript-eslint/no-explicit-any
-            (item: any) => item.id === returnItem.itemId,
-          )
-          if (!transactionItem) {
-            throw new Error(`Item dengan ID ${returnItem.itemId} tidak ditemukan`)
-          }
-
-          return returnItem.conditions.map((condition) => ({
-            id: `${returnItem.itemId}-${condition.kondisiAkhir}`,
-            productName: transactionItem.produk.name,
-            expectedReturnDate: transaction.tglSelesai || new Date(),
-            actualReturnDate,
-            condition: condition.kondisiAkhir,
-            quantity: condition.jumlahKembali,
-            modalAwal: condition.modalAwal || Number(transactionItem.produk.modalAwal),
-          }))
-        })
-
-        return PenaltyCalculator.calculateTransactionPenalties(itemsForCalculation)
+        } as PenaltyCalculationResult & { totalLatePenalty: number; totalConditionPenalty: number }
       }
+
+      // Legacy fallback for requests without conditionCategory/manualPrice
+      const itemsForCalculation = request.items.flatMap((returnItem) => {
+        const transactionItem = transaction.items.find(
+          //eslint-disable-next-line @typescript-eslint/no-explicit-any
+          (item: any) => item.id === returnItem.itemId,
+        )
+        if (!transactionItem) {
+          throw new Error(`Item dengan ID ${returnItem.itemId} tidak ditemukan`)
+        }
+
+        return returnItem.conditions.map((condition) => ({
+          id: `${returnItem.itemId}-${condition.kondisiAkhir}`,
+          productName: transactionItem.produk.name,
+          expectedReturnDate: transaction.tglSelesai || new Date(),
+          actualReturnDate,
+          condition: condition.kondisiAkhir,
+          quantity: condition.jumlahKembali,
+          modalAwal: condition.modalAwal || Number(transactionItem.produk.modalAwal),
+        }))
+      })
+
+      return PenaltyCalculator.calculateTransactionPenalties(itemsForCalculation)
     } catch (error) {
       kasirLogger.returnProcess.error('calculateBasicPenalties', 'Penalty calculation failed', {
         transaksiId,
@@ -1381,12 +1298,26 @@ export class UnifiedReturnService {
             nextStatus = 'selesai'
           }
 
-          if (nextStatus && nextStatus !== currentDbStatus) {
+          // ✅ M4 FIX: Persist Transaksi.flatLatePenalty & isLateReturn atomically alongside status
+          // so Dana Kasir & CSV Export accurately include late return penalties.
+          const sessionLatePenalty =
+            (penaltyCalculation as PenaltyCalculationResult & { totalLatePenalty?: number })
+              .totalLatePenalty ?? 0
+          const hasLatePenalty = sessionLatePenalty > 0
+          const statusChanged = Boolean(nextStatus && nextStatus !== currentDbStatus)
+
+          if (statusChanged || hasLatePenalty) {
             await tx.transaksi.update({
               where: { id: transaksiId },
               data: {
-                status: nextStatus,
-                ...(nextStatus === 'selesai' ? { tglKembali: returnDate } : {}),
+                ...(statusChanged ? { status: nextStatus } : {}),
+                ...(statusChanged && nextStatus === 'selesai' ? { tglKembali: returnDate } : {}),
+                ...(hasLatePenalty
+                  ? {
+                      isLateReturn: true,
+                      flatLatePenalty: { increment: new Decimal(sessionLatePenalty) },
+                    }
+                  : {}),
               },
             })
           }
@@ -1449,11 +1380,23 @@ export class UnifiedReturnService {
     penaltyCalculation: PenaltyCalculationResult,
     transaction: TransaksiForValidation,
   ): UnifiedActivityData {
-    // Calculate late penalty breakdown
+    // Calculate late penalty breakdown using exact calculated values
     const lateDays = penaltyCalculation.totalLateDays || 0
     const isLateReturn = lateDays > 0
-    const flatLatePenalty = isLateReturn ? 20000 * result.processedItems.length : 0
-    const totalConditionPenalty = penaltyCalculation.totalPenalty - flatLatePenalty
+    const extendedPenalty = penaltyCalculation as PenaltyCalculationResult & {
+      totalLatePenalty?: number
+      totalConditionPenalty?: number
+    }
+    const flatLatePenalty =
+      extendedPenalty.totalLatePenalty !== undefined
+        ? extendedPenalty.totalLatePenalty
+        : isLateReturn
+          ? 20000 * result.processedItems.length
+          : 0
+    const totalConditionPenalty =
+      extendedPenalty.totalConditionPenalty !== undefined
+        ? extendedPenalty.totalConditionPenalty
+        : Math.max(0, penaltyCalculation.totalPenalty - flatLatePenalty)
 
     // ✅ TASK 4: Calculate session number for activity logging
     const adaptedTransaction = this.adaptTransactionForPartialReturn(transaction)
@@ -1601,11 +1544,23 @@ export class UnifiedReturnService {
     penaltyCalculation: PenaltyCalculationResult,
     transaction: TransaksiForValidation,
   ): PenaltyPaymentData {
-    // Calculate late penalty breakdown
+    // Calculate late penalty breakdown using exact calculated values
     const lateDays = penaltyCalculation.totalLateDays || 0
     const isLateReturn = lateDays > 0
-    const flatLatePenalty = isLateReturn ? 20000 * result.processedItems.length : 0
-    const totalConditionPenalty = penaltyCalculation.totalPenalty - flatLatePenalty
+    const extendedPenalty = penaltyCalculation as PenaltyCalculationResult & {
+      totalLatePenalty?: number
+      totalConditionPenalty?: number
+    }
+    const flatLatePenalty =
+      extendedPenalty.totalLatePenalty !== undefined
+        ? extendedPenalty.totalLatePenalty
+        : isLateReturn
+          ? 20000 * result.processedItems.length
+          : 0
+    const totalConditionPenalty =
+      extendedPenalty.totalConditionPenalty !== undefined
+        ? extendedPenalty.totalConditionPenalty
+        : Math.max(0, penaltyCalculation.totalPenalty - flatLatePenalty)
 
     // Build item penalties array
     const itemPenalties = result.processedItems.map((processedItem) => {
@@ -1624,9 +1579,17 @@ export class UnifiedReturnService {
           ? `${parsedKondisi.size} | ${parsedKondisi.ageCategory}`
           : 'N/A'
 
-      // Calculate item-level late penalty
-      const itemLatePenalty = isLateReturn ? 20000 : 0
-      const itemConditionPenalty = processedItem.penalty - itemLatePenalty
+      // Use exact item-level late & condition penalties from Single Source of Truth
+      const calculatedItem = penaltyCalculation.itemPenalties.find(
+        (ip) => ip.itemId === processedItem.itemId,
+      ) as (PenaltyCalculationResult['itemPenalties'][number] & {
+        latePenalty?: number
+        conditionPenalty?: number
+      }) | undefined
+
+      const itemLatePenalty = calculatedItem?.latePenalty ?? 0
+      const itemConditionPenalty = calculatedItem?.conditionPenalty ?? processedItem.penalty
+      const itemTotalPenalty = itemLatePenalty + itemConditionPenalty
 
       // FIXED: Use manualPrice from request as the actual penalty
       const conditionsWithManualPrice = (processedItem.conditionBreakdown || []).map((cb, idx) => {
@@ -1647,7 +1610,7 @@ export class UnifiedReturnService {
         itemId: processedItem.itemId,
         productName: transactionItem.produk.name,
         sizeInfo,
-        totalPenalty: processedItem.penalty,
+        totalPenalty: itemTotalPenalty,
         latePenalty: itemLatePenalty,
         conditionPenalty: itemConditionPenalty,
         conditions: conditionsWithManualPrice,

@@ -61,13 +61,23 @@ interface SimpleReturnFormProps {
 
 interface PenaltyPreview {
   totalPenalty: number
+  totalLatePenalty: number
+  totalConditionPenalty: number
   isLateReturn: boolean
   lateDays: number
-  flatLatePenalty: number // Add this for display purposes
+  dailyLateRate: number
   itemBreakdown: Array<{
     itemId: string
     itemName: string
+    returnedQty: number
+    dailyLateRate: number
+    isAccessory: boolean
+    tierLabel: string
+    latePenalty: number
+    conditionPenalty: number
     penalty: number
+    isExemptFromLatePenalty: boolean
+    exemptReason?: string
   }>
 }
 
@@ -279,84 +289,73 @@ export function SimpleReturnForm({ kode, onClose }: SimpleReturnFormProps) {
     }
 
     try {
-      // ✅ PARTIAL RETURN FIX: Local penalty calculation using only items being returned
-      let totalPenalty = 0
-      const itemBreakdown: Array<{ itemId: string; itemName: string; penalty: number }> = []
+      // ✅ M1-M3 SINGLE SOURCE OF TRUTH: Use PenaltyCalculator.calculateReturnSessionPenalties
+      // Identical formula to backend: Rp 20.000 × lateDays × returnedQty (non-accessories) + condition penalties
+      const sessionInput = Object.entries(formState.itemConditions)
+        .map(([itemId, condition]) => {
+          const item = transaction.items?.find((i) => i.id === itemId)
+          const itemName = item?.produk?.name || 'Unknown Product'
+          const sizeInfo = item?.kondisiAwal
+            ? (() => {
+                const parts = item.kondisiAwal.split('|')
+                if (parts.length >= 4) {
+                  return ` (${parts[1]} | ${parts[2]})`
+                }
+                return ''
+              })()
+            : ''
 
-      // Only calculate penalty for items being returned (quantity > 0)
-      Object.entries(formState.itemConditions).forEach(([itemId, condition]) => {
-        const totalItemQuantity = condition.conditions.reduce(
-          (sum, c) => sum + (c.jumlahKembali || 0),
-          0,
-        )
+          // produk.category from API is category name string (e.g., 'organza', 'gamis-anak', 'sarung')
+          //eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const rawCategory = item?.produk?.category as any
+          const categoryId = typeof rawCategory === 'object' ? rawCategory?.id : undefined
+          const categoryName =
+            typeof rawCategory === 'object'
+              ? rawCategory?.name
+              : typeof rawCategory === 'string'
+                ? rawCategory
+                : undefined
+          const categoryType = typeof rawCategory === 'object' ? rawCategory?.type : undefined
 
-        // Skip items with 0 quantity (not being returned in this session)
-        if (totalItemQuantity === 0) {
-          return
-        }
-
-        let itemPenalty = 0
-
-        // Get item name and size info from transaction data
-        const item = transaction.items?.find((i) => i.id === itemId)
-        const itemName = item?.produk?.name || 'Unknown Product'
-
-        // Extract size information from kondisiAwal
-        const sizeInfo = item?.kondisiAwal
-          ? (() => {
-              const parts = item.kondisiAwal.split('|')
-              if (parts.length >= 4) {
-                return ` (${parts[1]} | ${parts[2]})`
-              }
-              return ''
-            })()
-          : ''
-
-        // Calculate penalty for each condition within this item
-        condition.conditions.forEach((c) => {
-          // Only calculate penalty for conditions with quantity > 0
-          if ((c.jumlahKembali || 0) > 0) {
-            // ✅ SIMPLE: All categories use jumlahKembali (quantity user input)
-            const effectivePrice = c.conditionCategory === 'BAIK' ? 0 : c.manualPrice || 0
-            const quantity = c.jumlahKembali || 0
-
-            itemPenalty += effectivePrice * quantity
+          return {
+            itemId,
+            productName: itemName + sizeInfo,
+            categoryId,
+            categoryName,
+            categoryType,
+            kondisiAwal: item?.kondisiAwal || null,
+            hasLinkedSarung: Boolean(item?.linkedSarung),
+            conditions: condition.conditions,
           }
         })
 
-        totalPenalty += itemPenalty
-        itemBreakdown.push({
-          itemId,
-          itemName: itemName + sizeInfo,
-          penalty: itemPenalty,
-        })
-      })
-
-      // Late return calculation - Updated to flat 20k penalty per item
-      const now = new Date()
-      const dueDate = transaction.tglSelesai ? new Date(transaction.tglSelesai) : null
-
-      // Use PenaltyCalculator for flat 20k per item penalty
-      const latePenaltyResult = PenaltyCalculator.calculateFlatLatePenalty(
-        dueDate || new Date(),
-        now,
+      const dueDate = transaction.tglSelesai ? new Date(transaction.tglSelesai) : new Date()
+      const sessionResult = PenaltyCalculator.calculateReturnSessionPenalties(
+        sessionInput,
+        dueDate,
+        new Date(),
       )
-      const isLateReturn = latePenaltyResult.isLate
-      const flatLatePenalty = latePenaltyResult.penalty // 20,000 per item
-      const lateDays = latePenaltyResult.lateDays
-
-      // ✅ PARTIAL RETURN FIX: Add flat late penalty to total (20k per item being returned)
-      if (isLateReturn) {
-        const returnableItemsCount = itemBreakdown.length // Only count items being returned
-        totalPenalty += flatLatePenalty * returnableItemsCount
-      }
 
       const preview: PenaltyPreview = {
-        totalPenalty,
-        isLateReturn,
-        lateDays,
-        flatLatePenalty, // Add this for display
-        itemBreakdown,
+        totalPenalty: sessionResult.totalPenalty,
+        totalLatePenalty: sessionResult.totalLatePenalty,
+        totalConditionPenalty: sessionResult.totalConditionPenalty,
+        isLateReturn: sessionResult.isLateReturn,
+        lateDays: sessionResult.lateDays,
+        dailyLateRate: sessionResult.dailyLateRate,
+        itemBreakdown: sessionResult.items.map((item) => ({
+          itemId: item.itemId,
+          itemName: item.productName,
+          returnedQty: item.returnedQty,
+          dailyLateRate: item.dailyLateRate,
+          isAccessory: item.isAccessory,
+          tierLabel: item.tierLabel,
+          latePenalty: item.latePenalty,
+          conditionPenalty: item.conditionPenalty,
+          penalty: item.totalPenalty,
+          isExemptFromLatePenalty: item.isExemptFromLatePenalty,
+          exemptReason: item.exemptReason,
+        })),
       }
 
       setFormState((prev) => ({ ...prev, penaltyPreview: preview }))
@@ -983,18 +982,53 @@ export function SimpleReturnForm({ kode, onClose }: SimpleReturnFormProps) {
                 </div>
 
                 {formState.penaltyPreview.isLateReturn && (
-                  <div className="text-sm text-orange-600">
-                    ⚠️ Terlambat {formState.penaltyPreview.lateDays} hari
+                  <div className="flex justify-between text-sm text-orange-600">
+                    <span>⚠️ Denda Terlambat ({formState.penaltyPreview.lateDays} hari)</span>
+                    <span className="font-medium">
+                      Rp {formState.penaltyPreview.totalLatePenalty.toLocaleString('id-ID')}
+                    </span>
+                  </div>
+                )}
+
+                {formState.penaltyPreview.totalConditionPenalty > 0 && (
+                  <div className="flex justify-between text-sm text-red-600">
+                    <span>Denda Kondisi Barang:</span>
+                    <span className="font-medium">
+                      Rp {formState.penaltyPreview.totalConditionPenalty.toLocaleString('id-ID')}
+                    </span>
                   </div>
                 )}
 
                 {formState.penaltyPreview.itemBreakdown.length > 0 && (
-                  <div className="border-t pt-3">
+                  <div className="border-t pt-3 space-y-1.5">
                     <div className="text-sm font-medium mb-2">Rincian per Item:</div>
-                    {formState.penaltyPreview.itemBreakdown.map((item, index) => (
-                      <div key={index} className="flex justify-between text-sm">
-                        <span className="text-gray-600">{item.itemName}</span>
-                        <span>Rp {item.penalty.toLocaleString('id-ID')}</span>
+                    {formState.penaltyPreview.itemBreakdown.map((item) => (
+                      <div key={item.itemId} className="flex justify-between items-start text-sm gap-2">
+                        <div className="text-gray-700">
+                          <span>{item.itemName}</span>
+                          {formState.penaltyPreview!.isLateReturn && item.isExemptFromLatePenalty && (
+                            <span className="ml-2 text-xs text-blue-600">
+                              ({item.exemptReason || 'Bebas denda terlambat'})
+                            </span>
+                          )}
+                          {formState.penaltyPreview!.isLateReturn &&
+                            !item.isExemptFromLatePenalty &&
+                            item.latePenalty > 0 && (
+                              <span className="ml-2 text-xs text-orange-600">
+                                ({item.tierLabel}: {item.returnedQty} unit ×{' '}
+                                {formState.penaltyPreview!.lateDays} hari × Rp{' '}
+                                {item.dailyLateRate.toLocaleString('id-ID')})
+                              </span>
+                            )}
+                          {item.conditionPenalty > 0 && (
+                            <span className="ml-2 text-xs text-red-600">
+                              (+ kondisi Rp {item.conditionPenalty.toLocaleString('id-ID')})
+                            </span>
+                          )}
+                        </div>
+                        <span className="font-medium whitespace-nowrap">
+                          Rp {item.penalty.toLocaleString('id-ID')}
+                        </span>
                       </div>
                     ))}
                   </div>
