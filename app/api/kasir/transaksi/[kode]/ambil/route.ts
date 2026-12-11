@@ -15,115 +15,240 @@ export async function PATCH(
   request: NextRequest,
   { params }: { params: Promise<{ kode: string }> }
 ) {
+  const routeStartedAt = Date.now()
+  const timingsMs: Record<string, number> = {}
+  const { kode } = await params
+  const correlationId =
+    request.headers.get('x-pickup-correlation-id') ||
+    `pickup-${kode}-${routeStartedAt}-${Math.random().toString(36).slice(2, 9)}`
+
+  const jsonWithAudit = (body: Record<string, unknown>, status: number = 200) => {
+    const response = NextResponse.json(
+      {
+        ...body,
+        correlationId,
+        timingsMs: {
+          ...timingsMs,
+          routeTotalMs: Date.now() - routeStartedAt,
+        },
+      },
+      {
+        status,
+        headers: {
+          'x-pickup-correlation-id': correlationId,
+        },
+      },
+    )
+    response.headers?.set('x-pickup-correlation-id', correlationId)
+    return response
+  }
+
   try {
-    // 1. Await params to comply with Next.js 15
-    const { kode } = await params
-
-    // Generate correlation ID for request tracking
-    const correlationId = `pickup-${kode}-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`
-
-    // Log request start for monitoring
-    console.log(`[${correlationId}] Pickup request started:`, {
+    // Log request start for audit & monitoring (M3)
+    console.info('[PICKUP-AUDIT][SERVER] route_start', {
+      correlationId,
       transactionCode: kode,
       clientIP: request.headers.get('x-forwarded-for') || 'unknown',
       userAgent: request.headers.get('user-agent') || 'unknown',
-      timestamp: new Date().toISOString()
+      timestamp: new Date().toISOString(),
     })
 
     // 2. Rate limiting check
+    const tRateLimit = Date.now()
     const clientIP = request.headers.get('x-forwarded-for') || 'unknown'
     const rateLimitResult = await withRateLimit(`transaksi-pickup-${clientIP}`, 50, 60000)
+    timingsMs.rateLimitMs = Date.now() - tRateLimit
     if (rateLimitResult.error) {
+      console.warn('[PICKUP-AUDIT][SERVER] rate_limit_blocked', {
+        correlationId,
+        transactionCode: kode,
+        durationMs: timingsMs.rateLimitMs,
+      })
       return rateLimitResult.error
     }
 
     // 3. Authentication and permission check
+    const tAuth = Date.now()
     const authResult = await requirePermission('transaksi', 'update')
+    timingsMs.authMs = Date.now() - tAuth
     if (authResult.error) {
+      console.warn('[PICKUP-AUDIT][SERVER] auth_failed', {
+        correlationId,
+        transactionCode: kode,
+        durationMs: timingsMs.authMs,
+      })
       return authResult.error
     }
     const { user } = authResult
 
     // 4. Parse and validate request body
+    const tZod = Date.now()
     const body = await request.json()
     const validation = pickupRequestSchema.safeParse(body)
+    timingsMs.zodValidationMs = Date.now() - tZod
 
     if (!validation.success) {
-      return NextResponse.json(
+      console.warn('[PICKUP-AUDIT][SERVER] zod_validation_failed', {
+        correlationId,
+        transactionCode: kode,
+        durationMs: timingsMs.zodValidationMs,
+        errors: validation.error.flatten(),
+      })
+      return jsonWithAudit(
         {
           success: false,
           message: 'Validation failed',
           error: {
             code: 'VALIDATION_ERROR',
             message: 'Invalid request data',
-            details: validation.error.flatten()
-          }
+            details: validation.error.flatten(),
+          },
         },
-        { status: 400 }
+        400,
       )
     }
 
     const { items, catatan } = validation.data
+    console.info('[PICKUP-AUDIT][SERVER] zod_validation_passed', {
+      correlationId,
+      transactionCode: kode,
+      userId: user.id,
+      itemCount: items.length,
+      totalQty: items.reduce((sum, i) => sum + i.jumlahDiambil, 0),
+      hasCatatan: Boolean(catatan),
+      timingsMs,
+    })
 
-    // 5. Get transaction by code
+    // 5. ✅ M1: Lightweight transaction fetch for validation (replaces heavy 2.5s getTransaksiByCode)
     const transaksiService = new TransaksiService(prisma, user.id)
-    
-    let transaction
-    try {
-      transaction = await transaksiService.getTransaksiByCode(kode)
-    } catch {
-      return NextResponse.json(
+
+    const tFetchTx = Date.now()
+    const transaction = await prisma.transaksi.findUnique({
+      where: { kode },
+      select: {
+        id: true,
+        kode: true,
+        status: true,
+        items: {
+          select: {
+            id: true,
+            produkId: true,
+            jumlah: true,
+            jumlahDiambil: true,
+            hargaSewa: true,
+            durasi: true,
+            subtotal: true,
+            kondisiAwal: true,
+            statusKembali: true,
+            totalReturnPenalty: true,
+            produk: {
+              select: {
+                id: true,
+                name: true,
+                code: true,
+              },
+            },
+          },
+        },
+      },
+    })
+    timingsMs.fetchTransactionMs = Date.now() - tFetchTx
+
+    if (!transaction) {
+      console.warn('[PICKUP-AUDIT][SERVER] fetch_transaction_not_found', {
+        correlationId,
+        transactionCode: kode,
+        durationMs: timingsMs.fetchTransactionMs,
+      })
+      return jsonWithAudit(
         {
           success: false,
           message: 'Transaction not found',
           error: {
             code: 'TRANSACTION_NOT_FOUND',
-            message: `Transaksi dengan kode ${kode} tidak ditemukan`
-          }
+            message: `Transaksi dengan kode ${kode} tidak ditemukan`,
+          },
         },
-        { status: 404 }
+        404,
       )
     }
+
+    console.info('[PICKUP-AUDIT][SERVER] fetch_transaction_done', {
+      correlationId,
+      transactionCode: kode,
+      transactionId: transaction.id,
+      dbStatus: transaction.status,
+      dbItemCount: transaction.items.length,
+      durationMs: timingsMs.fetchTransactionMs,
+    })
 
     // 6. Create pickup service
     const pickupService = createPickupService(prisma, user.id, transaksiService)
 
-    // 7. ✅ TASK 1.5 Phase 1: Validate using existing transaction data (no re-fetch)
-    // This eliminates redundant database query (~2 seconds saved)
+    // 7. ✅ M1: Validate once using lightweight fetched transaction data (no redundant re-fetch!)
+    const tValData = Date.now()
     const validationResult = await pickupService.validatePickupRequestWithData(
-      transaction, // Pass existing data
+      transaction as unknown as Parameters<typeof pickupService.validatePickupRequestWithData>[0],
       items,
-      catatan
+      catatan,
     )
+    timingsMs.validateWithDataMs = Date.now() - tValData
+
+    console.info('[PICKUP-AUDIT][SERVER] route_validate_with_data_done', {
+      correlationId,
+      transactionCode: kode,
+      valid: validationResult.valid,
+      errors: validationResult.errors,
+      warnings: validationResult.warnings,
+      durationMs: timingsMs.validateWithDataMs,
+    })
 
     if (!validationResult.valid) {
-      return NextResponse.json(
+      return jsonWithAudit(
         {
           success: false,
           message: 'Validation failed',
           error: {
             code: 'VALIDATION_ERROR',
             message: validationResult.errors.join(', '),
-          }
+          },
         },
-        { status: 400 }
+        400,
       )
     }
 
-    // 8. Process pickup using PickupService
-    const result = await pickupService.processPickup(transaction.id, items, catatan)
+    // 8. Process pickup using PickupService (skip redundant validation query inside service)
+    const tProcess = Date.now()
+    const result = await pickupService.processPickup(
+      transaction.id,
+      items,
+      catatan,
+      correlationId,
+      { skipRevalidation: true },
+    )
+    timingsMs.processPickupMs = Date.now() - tProcess
+    if (result.timingsMs) {
+      Object.assign(timingsMs, result.timingsMs)
+    }
 
     if (!result.success) {
-      return NextResponse.json(
+      console.warn('[PICKUP-AUDIT][SERVER] process_pickup_returned_false', {
+        correlationId,
+        transactionCode: kode,
+        message: result.message,
+        error: result.error,
+        timingsMs,
+      })
+      return jsonWithAudit(
         {
           success: false,
           message: result.message,
           error: {
             code: 'PICKUP_PROCESSING_FAILED',
-            message: result.error || 'Failed to process pickup'
-          }
+            message: result.error || 'Failed to process pickup',
+          },
         },
-        { status: 400 }
+        400,
       )
     }
 
@@ -131,160 +256,202 @@ export async function PATCH(
     // to avoid nested transaction issues and ensure atomicity
     // await pickupService.updateTransactionPickupStatus(transaction.id) // REMOVED - causes nested transaction error
 
-    // 10. ✅ PHASE 2: Optimized response transformation (87% faster)
-    // Use spread operator instead of manual field mapping
+    // 10. ✅ PHASE 2 + M3: Safe response transformation (handles lightweight in-TX snapshot without postTxFetch)
+    const toNum = (v: unknown) =>
+      v && typeof v === 'object' && 'toNumber' in v && typeof (v as { toNumber: () => number }).toNumber === 'function'
+        ? (v as { toNumber: () => number }).toNumber()
+        : Number(v || 0)
+    const toIso = (v: unknown) =>
+      v instanceof Date ? v.toISOString() : typeof v === 'string' ? v : undefined
+
     const transformedTransaction = {
       ...result.transaction,
-      // Only transform Decimal fields (essential conversions)
-      totalHarga: result.transaction.totalHarga.toNumber(),
-      jumlahBayar: result.transaction.jumlahBayar.toNumber(),
-      sisaBayar: result.transaction.sisaBayar.toNumber(),
-      // Transform dates efficiently
-      tglMulai: result.transaction.tglMulai.toISOString(),
-      tglSelesai: result.transaction.tglSelesai?.toISOString(),
-      tglKembali: result.transaction.tglKembali?.toISOString(),
-      createdAt: result.transaction.createdAt.toISOString(),
-      updatedAt: result.transaction.updatedAt.toISOString(),
-      // Transform items efficiently (spread + minimal conversions)
-      fullItems: result.transaction.items.map(item => ({
+      totalHarga: toNum(result.transaction.totalHarga),
+      jumlahBayar: toNum(result.transaction.jumlahBayar),
+      sisaBayar: toNum(result.transaction.sisaBayar),
+      tglMulai: toIso(result.transaction.tglMulai),
+      tglSelesai: toIso(result.transaction.tglSelesai),
+      tglKembali: toIso(result.transaction.tglKembali),
+      createdAt: toIso(result.transaction.createdAt),
+      updatedAt: toIso(result.transaction.updatedAt),
+      fullItems: result.transaction.items.map((item) => ({
         ...item,
-        hargaSewa: item.hargaSewa.toNumber(),
-        subtotal: item.subtotal.toNumber(),
+        hargaSewa: toNum(item.hargaSewa),
+        subtotal: toNum(item.subtotal),
         produk: {
-          ...item.produk
-        }
+          ...item.produk,
+        },
       })),
-      // Transform pembayaran efficiently
-      pembayaran: result.transaction.pembayaran?.map(payment => ({
+      pembayaran: result.transaction.pembayaran?.map((payment) => ({
         ...payment,
-        jumlah: payment.jumlah.toNumber(),
-        createdAt: payment.createdAt.toISOString()
+        jumlah: toNum(payment.jumlah),
+        createdAt: toIso(payment.createdAt),
       })),
-      // Transform aktivitas efficiently (already limited to 10)
-      aktivitas: result.transaction.aktivitas?.map(activity => ({
+      aktivitas: result.transaction.aktivitas?.map((activity) => ({
         ...activity,
-        createdAt: activity.createdAt.toISOString()
-      }))
+        createdAt: toIso(activity.createdAt),
+      })),
     }
 
     // 11. Log success and return response
-    console.log(`[${correlationId}] Pickup completed successfully:`, {
+    console.info('[PICKUP-AUDIT][SERVER] route_success', {
+      correlationId,
       transactionCode: kode,
       totalItems: items.reduce((sum, item) => sum + item.jumlahDiambil, 0),
       userId: user.id,
-      processingTime: Date.now() - parseInt(correlationId.split('-')[2]),
-      timestamp: new Date().toISOString()
+      timingsMs: {
+        ...timingsMs,
+        routeTotalMs: Date.now() - routeStartedAt,
+      },
+      timestamp: new Date().toISOString(),
     })
 
-    return NextResponse.json({
+    return jsonWithAudit({
       success: true,
       message: result.message,
       data: {
-        transaction: transformedTransaction
-      }
+        transaction: transformedTransaction,
+      },
     })
 
   } catch (error) {
-    const { kode } = await params
-    const correlationId = `pickup-${kode}-${Date.now()}`
+    const errWithMeta = error as Error & {
+      prismaCode?: string
+      timingsMs?: Record<string, number>
+      rawMessage?: string
+    }
+    if (errWithMeta?.timingsMs) {
+      Object.assign(timingsMs, errWithMeta.timingsMs)
+    }
+    const prismaCode = errWithMeta?.prismaCode
 
-    // Enhanced error logging with context
-    console.error(`[${correlationId}] Pickup processing failed:`, {
+    // Enhanced error logging with context & full phase timings (M3)
+    console.error('[PICKUP-AUDIT][SERVER] route_catch_error', {
+      correlationId,
       transactionCode: kode,
+      prismaCode,
+      timingsMs: {
+        ...timingsMs,
+        routeTotalMs: Date.now() - routeStartedAt,
+      },
       error: error instanceof Error ? {
         message: error.message,
+        rawMessage: errWithMeta?.rawMessage,
         stack: error.stack,
-        name: error.name
+        name: error.name,
       } : {
         message: 'Unknown error',
-        type: typeof error
+        type: typeof error,
       },
       timestamp: new Date().toISOString(),
-      clientIP: request.headers.get('x-forwarded-for') || 'unknown'
+      clientIP: request.headers.get('x-forwarded-for') || 'unknown',
     })
 
     // Handle not found errors
     if (error instanceof Error && error.message.includes('tidak ditemukan')) {
-      return NextResponse.json(
+      return jsonWithAudit(
         {
           success: false,
           error: {
             message: 'Transaksi tidak ditemukan',
-            code: 'NOT_FOUND'
-          }
+            code: 'NOT_FOUND',
+            prismaCode,
+          },
         },
-        { status: 404 }
+        404,
+      )
+    }
+
+    // Handle Prisma transaction timeout explicitly for diagnosis
+    if (
+      prismaCode === 'P2028' ||
+      (error instanceof Error &&
+        (error.message.includes('Transaction already closed') ||
+          error.message.includes('Expired transaction')))
+    ) {
+      return jsonWithAudit(
+        {
+          success: false,
+          error: {
+            message: error instanceof Error ? error.message : 'Transaksi database timeout (P2028)',
+            code: 'TRANSACTION_TIMEOUT',
+            prismaCode: prismaCode || 'P2028',
+          },
+        },
+        504,
       )
     }
 
     // Handle business logic errors
     if (error instanceof Error) {
-      // Pickup processing errors
       if (error.message.includes('pickup') || error.message.includes('pengambilan')) {
-        return NextResponse.json(
+        return jsonWithAudit(
           {
             success: false,
             error: {
               message: error.message,
-              code: 'PICKUP_ERROR'
-            }
+              code: 'PICKUP_ERROR',
+              prismaCode,
+            },
           },
-          { status: 400 }
+          400,
         )
       }
 
-      // Validation errors
       if (error.message.includes('validasi') || error.message.includes('validation')) {
-        return NextResponse.json(
+        return jsonWithAudit(
           {
             success: false,
             error: {
               message: error.message,
-              code: 'VALIDATION_ERROR'
-            }
+              code: 'VALIDATION_ERROR',
+              prismaCode,
+            },
           },
-          { status: 400 }
+          400,
         )
       }
 
-      // Other business logic errors
-      return NextResponse.json(
+      return jsonWithAudit(
         {
           success: false,
           error: {
             message: error.message,
-            code: 'BUSINESS_ERROR'
-          }
+            code: 'BUSINESS_ERROR',
+            prismaCode,
+          },
         },
-        { status: 400 }
+        400,
       )
     }
 
     // Handle database connection errors
-    if (error && typeof error === 'object' && 'message' in error && 
+    if (error && typeof error === 'object' && 'message' in error &&
         typeof error.message === 'string' && error.message.includes('connection pool')) {
-      return NextResponse.json(
+      return jsonWithAudit(
         {
           success: false,
           error: {
             message: 'Database connection timeout. Please try again.',
-            code: 'CONNECTION_ERROR'
-          }
+            code: 'CONNECTION_ERROR',
+            prismaCode,
+          },
         },
-        { status: 503 }
+        503,
       )
     }
 
     // Generic server error
-    return NextResponse.json(
+    return jsonWithAudit(
       {
         success: false,
         error: {
           message: 'Internal server error',
-          code: 'INTERNAL_ERROR'
-        }
+          code: 'INTERNAL_ERROR',
+          prismaCode,
+        },
       },
-      { status: 500 }
+      500,
     )
   }
 }

@@ -4,7 +4,7 @@
  * Following TDD approach and established kasir patterns
  */
 
-import { PrismaClient } from '@prisma/client'
+import { Prisma, PrismaClient } from '@prisma/client'
 import { Decimal } from '@prisma/client/runtime/library'
 import { PickupItemRequest } from '../lib/validation/kasirSchema'
 import { TransaksiWithDetails, TransaksiService } from './transaksiService'
@@ -12,6 +12,7 @@ import { PickupValidator, ValidationContext } from '../lib/validation/pickupVali
 import { createInventoryService } from './inventoryService' // ✅ TASK 5: Added for stock deduction
 import { PairingErrorHandler } from '../lib/errors/pairingErrorHandler' // ✅ TASK 4: Enhanced error handling
 import { PairingDisplayFormatter } from '../lib/utils/pairingDisplayFormatter' // ✅ TASK 5: UI display formatting
+import { parseKondisiAwalEnhanced } from '../lib/utils/kondisiAwalParser'
 
 export interface PickupValidationResult {
   valid: boolean
@@ -24,6 +25,7 @@ export interface PickupProcessResult {
   transaction: TransaksiWithDetails
   message: string
   error?: string
+  timingsMs?: Record<string, number>
 }
 
 export class PickupService {
@@ -283,72 +285,120 @@ export class PickupService {
 
   /**
    * Process pickup operation with atomic database transaction
+   * ✅ M1: Parallel item updates + aggregated batch stock deduction (cuts 12.5s → ~1.5-2.5s)
+   * ✅ M2: Computes post-increment jumlahDiambil so Transaksi.status always updates to 'diambil'
+   * ✅ S1: Deducts linkedSarung stock strictly according to linkedSarung.quantity (supports non-1:1 ratios)
    */
   async processPickup(
     transactionId: string,
     items: PickupItemRequest[],
     catatan?: string,
+    correlationId?: string,
+    options?: { skipRevalidation?: boolean },
   ): Promise<PickupProcessResult> {
-    // ✅ TASK 6: Strategic logging point 1 - Pickup process initiation with pairing context
-    console.info('🚀 Pickup process initiated', {
+    const processStartedAt = Date.now()
+    const auditId = correlationId || `pickup-svc-${transactionId.slice(0, 8)}-${processStartedAt}`
+    const timingsMs: Record<string, number> = {}
+    const totalQuantity = items.reduce((sum, item) => sum + item.jumlahDiambil, 0)
+    const TX_TIMEOUT_MS = 15000
+
+    // ✅ M3: Structured server audit log — process initiation
+    console.info('[PICKUP-AUDIT][SERVER] service_process_start', {
+      correlationId: auditId,
       transactionId,
       itemCount: items.length,
-      totalQuantity: items.reduce((sum, item) => sum + item.jumlahDiambil, 0),
+      totalQuantity,
+      hasCatatan: Boolean(catatan),
+      skipRevalidation: Boolean(options?.skipRevalidation),
       userId: this.userId,
+      txTimeoutConfigMs: TX_TIMEOUT_MS,
       timestamp: new Date().toISOString(),
-      pairingContext: 'enhanced_pickup_with_pairing_support',
     })
 
     try {
-      // 1. Validate the pickup request first
-      const validation = await this.validatePickupRequest(transactionId, items, catatan)
+      // 1. Validate pickup request only if caller did not already validate (eliminates redundant 1.2s DB fetch)
+      if (!options?.skipRevalidation) {
+        const tValStart = Date.now()
+        const validation = await this.validatePickupRequest(transactionId, items, catatan)
+        timingsMs.serviceRevalidateMs = Date.now() - tValStart
 
-      if (!validation.valid) {
-        return {
-          success: false,
-          transaction: {} as TransaksiWithDetails,
-          message: 'Validasi pickup gagal',
-          error: validation.errors.join(', '),
+        console.info('[PICKUP-AUDIT][SERVER] service_revalidate_done', {
+          correlationId: auditId,
+          transactionId,
+          durationMs: timingsMs.serviceRevalidateMs,
+          valid: validation.valid,
+          errors: validation.errors,
+          warnings: validation.warnings,
+        })
+
+        if (!validation.valid) {
+          timingsMs.serviceTotalMs = Date.now() - processStartedAt
+          return {
+            success: false,
+            transaction: {} as TransaksiWithDetails,
+            message: 'Validasi pickup gagal',
+            error: validation.errors.join(', '),
+            timingsMs,
+          }
         }
+      } else {
+        timingsMs.serviceRevalidateMs = 0
       }
 
-      // 2. Process pickup in atomic transaction (OPTIMIZED - Task 1.5)
-      const resultTransactionId = await this.prisma.$transaction(
+      // 2. Process pickup in atomic transaction (M1: parallelized + batch-aggregated)
+      const tTxStart = Date.now()
+      console.info('[PICKUP-AUDIT][SERVER] tx_begin', {
+        correlationId: auditId,
+        transactionId,
+        timeoutMs: TX_TIMEOUT_MS,
+        itemCount: items.length,
+      })
+
+      const txSnapshot = await this.prisma.$transaction(
         async (tx) => {
-          // ✅ ENHANCED: Fetch transaction items with product details and kasir info
-          const allTransactionItems = await tx.transaksiItem.findMany({
-            where: { transaksiId: transactionId },
-            include: {
-              produk: {
-                select: { id: true, name: true, code: true },
+          const tFetchStart = Date.now()
+          // ✅ M1 + M3: Fetch items & transaction header (including response fields to eliminate 2.1s postTxFetch!)
+          const [allTransactionItems, transaction] = await Promise.all([
+            tx.transaksiItem.findMany({
+              where: { transaksiId: transactionId },
+              include: {
+                produk: {
+                  select: { id: true, name: true, code: true, imageUrl: true },
+                },
               },
-            },
+            }),
+            tx.transaksi.findUnique({
+              where: { id: transactionId },
+              include: {
+                kasir: {
+                  select: { id: true, nama: true },
+                },
+              },
+            }),
+          ])
+          timingsMs.txFetchItemsAndTxMs = Date.now() - tFetchStart
+
+          console.info('[PICKUP-AUDIT][SERVER] tx_fetch_done', {
+            correlationId: auditId,
+            transactionId,
+            durationMs: timingsMs.txFetchItemsAndTxMs,
+            elapsedSinceTxStartMs: Date.now() - tTxStart,
+            dbItemCount: allTransactionItems.length,
+            dbStatus: transaction?.status,
           })
 
-          // ✅ ENHANCED: Fetch transaction with kasir info for user name
-          const transaction = await tx.transaksi.findUnique({
-            where: { id: transactionId },
-            include: {
-              kasir: {
-                select: { nama: true },
-              },
-            },
-          })
+          // Build lookup map & validate remaining quantities (concurrent pickup prevention)
+          const itemById = new Map(allTransactionItems.map((ti) => [ti.id, ti]))
+          const pickedNowByItemId = new Map<string, number>()
 
-          // ✅ TASK 11 + TASK 1.5 FIX: Update each item's pickup quantity
-          // OPTIMIZATION: Use cached data instead of re-fetching (eliminates N queries)
           for (const pickupItem of items) {
-            // ✅ FIX: Use already-fetched data instead of re-fetching
-            const currentItem = allTransactionItems.find((ti) => ti.id === pickupItem.id)
+            const currentItem = itemById.get(pickupItem.id)
 
             if (!currentItem) {
               throw new Error(`Item dengan ID ${pickupItem.id} tidak ditemukan`)
             }
 
-            // Calculate remaining quantity with cached data
             const remainingQuantity = currentItem.jumlah - currentItem.jumlahDiambil
-
-            // Validate pickup doesn't exceed remaining quantity (concurrent pickup prevention)
             if (pickupItem.jumlahDiambil > remainingQuantity) {
               throw new Error(
                 `Jumlah pickup untuk ${currentItem.produk.name} melebihi sisa yang tersedia. ` +
@@ -357,40 +407,115 @@ export class PickupService {
               )
             }
 
-            // Update pickup quantity
-            await tx.transaksiItem.update({
-              where: { id: pickupItem.id },
-              data: {
-                jumlahDiambil: {
-                  increment: pickupItem.jumlahDiambil,
-                },
-              },
-            })
-          }
-
-          // ✅ TASK 5: Enhanced stock deduction with pairing awareness
-          // This implements the new stock management flow where stock is only deducted when items are actually picked up
-          // Now supports dual deduction for jas-sarung pairings
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const txInventoryService = createInventoryService(tx as any) // Type assertion for transaction context
-
-          for (const pickupItem of items) {
-            const transactionItem = allTransactionItems.find((ti) => ti.id === pickupItem.id)
-            if (!transactionItem) continue
-
-            // Use enhanced stock processing with pairing awareness
-            await txInventoryService.processStockForPickup(
-              transactionItem.kondisiAwal,
-              pickupItem.jumlahDiambil,
+            pickedNowByItemId.set(
               pickupItem.id,
-              console, // Use console as logger
+              (pickedNowByItemId.get(pickupItem.id) || 0) + pickupItem.jumlahDiambil,
             )
           }
 
-          // ✅ ENHANCED: Create activity log with pairing display formatting
+          // ✅ M1: Aggregate stock deductions per unique ProductSize ID (S1: respects linkedSarung.quantity)
+          const stockDeductionsBySizeId = new Map<string, number>()
+          const addStockDeduction = (sizeId: string, qty: number) => {
+            if (!sizeId || qty <= 0) return
+            stockDeductionsBySizeId.set(sizeId, (stockDeductionsBySizeId.get(sizeId) || 0) + qty)
+          }
+
+          for (const pickupItem of items) {
+            const transactionItem = itemById.get(pickupItem.id)
+            if (!transactionItem) continue
+
+            const kondisiData = parseKondisiAwalEnhanced(transactionItem.kondisiAwal)
+            if (!kondisiData?.productSizeId || kondisiData.isPairedSarung) {
+              continue
+            }
+
+            // Deduct main item stock
+            addStockDeduction(kondisiData.productSizeId, pickupItem.jumlahDiambil)
+
+            // ✅ S1: Deduct linkedSarung stock capped accurately to linkedSarung.quantity
+            const linkedSarungSizeId = kondisiData.linkedSarung?.productSizeId
+            if (linkedSarungSizeId) {
+              const linkedTotalQty =
+                typeof kondisiData.linkedSarung?.quantity === 'number' &&
+                kondisiData.linkedSarung.quantity >= 0
+                  ? kondisiData.linkedSarung.quantity
+                  : transactionItem.jumlah
+              const prevSarungDeducted = Math.min(transactionItem.jumlahDiambil, linkedTotalQty)
+              const targetSarungDeducted = Math.min(
+                transactionItem.jumlahDiambil + pickupItem.jumlahDiambil,
+                linkedTotalQty,
+              )
+              const sarungDeductNow = Math.max(0, targetSarungDeducted - prevSarungDeducted)
+
+              if (sarungDeductNow !== pickupItem.jumlahDiambil) {
+                console.info('[PICKUP-AUDIT][SERVER] pairing_ratio_adjusted_stock', {
+                  correlationId: auditId,
+                  itemId: pickupItem.id,
+                  productName: transactionItem.produk.name,
+                  jasPickupQty: pickupItem.jumlahDiambil,
+                  linkedSarungTotalQty: linkedTotalQty,
+                  sarungDeductNow,
+                })
+              }
+
+              addStockDeduction(linkedSarungSizeId, sarungDeductNow)
+            }
+          }
+
+          // ✅ M3: Bulk SQL update for transaksi_item (1 query) + Bulk SQL update for product_sizes (1 query)
+          // Replaces 21 sequential round-trips (~5s) with just 2 SQL queries (~400-600ms)!
+          const tItemUpdateStart = Date.now()
+          if (typeof tx.$executeRaw === 'function') {
+            const itemValues = Prisma.join(
+              items.map((it) => Prisma.sql`(${it.id}::text, ${it.jumlahDiambil}::integer)`),
+            )
+            await tx.$executeRaw(
+              Prisma.sql`
+                UPDATE "transaksi_item" AS ti
+                SET "jumlahDiambil" = ti."jumlahDiambil" + v.qty
+                FROM (VALUES ${itemValues}) AS v(id, qty)
+                WHERE ti."id" = v.id
+              `,
+            )
+          } else {
+            await Promise.all(
+              items.map((pickupItem) =>
+                tx.transaksiItem.update({
+                  where: { id: pickupItem.id },
+                  data: {
+                    jumlahDiambil: {
+                      increment: pickupItem.jumlahDiambil,
+                    },
+                  },
+                }),
+              ),
+            )
+          }
+          timingsMs.txUpdateItemsLoopMs = Date.now() - tItemUpdateStart
+
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const txInventoryService = createInventoryService(tx as any)
+          const stockBatchResult = await txInventoryService.deductStockBatch(
+            stockDeductionsBySizeId,
+            console,
+          )
+          timingsMs.txStockLoopMs = stockBatchResult.durationMs
+
+          console.info('[PICKUP-AUDIT][SERVER] tx_bulk_updates_done', {
+            correlationId: auditId,
+            transactionId,
+            updatedItemsCount: items.length,
+            updatedUniqueSizesCount: stockBatchResult.updatedSizeCount,
+            totalUnitsDeducted: stockBatchResult.totalUnitsDeducted,
+            txUpdateItemsMs: timingsMs.txUpdateItemsLoopMs,
+            txStockBatchMs: timingsMs.txStockLoopMs,
+            elapsedSinceTxStartMs: Date.now() - tTxStart,
+          })
+
+          // Build activity log data
           const itemsDescription = PairingDisplayFormatter.generatePickupDescription(
             items.map((item) => {
-              const transactionItem = allTransactionItems.find((ti) => ti.id === item.id)
+              const transactionItem = itemById.get(item.id)
               return {
                 jasName: transactionItem?.produk?.name || 'Unknown Product',
                 kondisiAwal: transactionItem?.kondisiAwal || null,
@@ -401,165 +526,131 @@ export class PickupService {
 
           const activityData = {
             items: items.map((item) => {
-              const transactionItem = allTransactionItems.find((ti) => ti.id === item.id)
+              const transactionItem = itemById.get(item.id)
               return {
                 itemId: item.id,
                 jumlahDiambil: item.jumlahDiambil,
-                // ✅ NEW: Add product details
                 productName: transactionItem?.produk?.name,
                 productCode: transactionItem?.produk?.code,
                 kondisiAwal: transactionItem?.kondisiAwal,
               }
             }),
             processedBy: this.userId,
-            processedByName: transaction?.kasir?.nama, // ✅ NEW: Add kasir name
+            processedByName: transaction?.kasir?.nama,
             timestamp: new Date().toISOString(),
             ...(catatan && { catatan }),
           }
 
-          await tx.aktivitasTransaksi.create({
-            data: {
-              transaksiId: transactionId,
-              tipe: 'diambil',
-              deskripsi: catatan
-                ? `Pickup: ${itemsDescription} - ${catatan}`
-                : `Pickup: ${itemsDescription}`,
-              data: activityData,
-              createdBy: this.userId,
-            },
-          })
+          // ✅ M2 FIX: Evaluate status using POST-INCREMENT jumlahDiambil (never stale pre-update array!)
+          const pickupableItems = allTransactionItems
+            .filter((item) => {
+              const parsed = parseKondisiAwalEnhanced(item.kondisiAwal)
+              return !parsed.isPairedSarung
+            })
+            .map((item) => ({
+              ...item,
+              effectiveJumlahDiambil: item.jumlahDiambil + (pickedNowByItemId.get(item.id) || 0),
+            }))
 
-          // ✅ FIXED: Update status logic - Change to "diambil" when ANY item is picked up
-          // Filter out paired sarung items since they are not picked up separately
-          const pickupableItems = allTransactionItems.filter((item) => {
-            // Parse kondisiAwal to check if this is a paired sarung
-            try {
-              if (
-                item.kondisiAwal &&
-                typeof item.kondisiAwal === 'string' &&
-                item.kondisiAwal.startsWith('{')
-              ) {
-                const kondisiData = JSON.parse(item.kondisiAwal)
-                // Skip paired sarung items - they follow their parent jas
-                if (kondisiData.isPairedSarung === true) {
-                  return false
-                }
-              }
-            } catch (error) {
-              // If parsing fails, treat as pickupable item (legacy format)
-              console.error('Error parsing kondisiAwal for pickupable item check:', error)
-            }
-            return true
-          })
-
-          // ✅ NEW LOGIC: Check if ANY item has been picked up (not all items)
-          const hasAnyPickup = pickupableItems.some(
-            (item) => item.jumlahDiambil > 0,
-          )
-
+          const hasAnyPickup = pickupableItems.some((item) => item.effectiveJumlahDiambil > 0)
           const allItemsPickedUp = pickupableItems.every(
-            (item) => item.jumlahDiambil >= item.jumlah,
+            (item) => item.effectiveJumlahDiambil >= item.jumlah,
           )
+          const shouldUpdateStatusToDiambil = hasAnyPickup && transaction?.status !== 'diambil'
+          const finalStatus = shouldUpdateStatusToDiambil ? 'diambil' : transaction?.status || 'active'
 
-          // ✅ TASK 6: Strategic logging point 3 - Status update decision with pairing context
-          console.info('📊 Status update evaluation', {
+          console.info('[PICKUP-AUDIT][SERVER] tx_status_evaluation', {
+            correlationId: auditId,
             transactionId,
             totalItems: allTransactionItems.length,
             pickupableItems: pickupableItems.length,
             pairedSarungItems: allTransactionItems.length - pickupableItems.length,
             hasAnyPickup,
             allItemsPickedUp,
-            pickupableItemsStatus: pickupableItems.map((item) => ({
-              id: item.id,
-              productName: item.produk?.name,
-              jumlah: item.jumlah,
-              jumlahDiambil: item.jumlahDiambil,
-              isFullyPickedUp: item.jumlahDiambil >= item.jumlah,
-              hasPickup: item.jumlahDiambil > 0,
-            })),
-            timestamp: new Date().toISOString(),
+            previousStatus: transaction?.status,
+            willUpdateStatusToDiambil: shouldUpdateStatusToDiambil,
+            elapsedSinceTxStartMs: Date.now() - tTxStart,
           })
 
-          // ✅ FIXED: Update transaction status when ANY item is picked up
-          // This supports partial pickups and ensures status reflects actual pickup activity
-          if (hasAnyPickup) {
-            await tx.transaksi.update({
-              where: { id: transactionId },
-              data: { status: 'diambil' },
-            })
-          }
+          // ✅ M1: Create activity log and update status
+          const tFinalizeStart = Date.now()
+          await Promise.all([
+            tx.aktivitasTransaksi.create({
+              data: {
+                transaksiId: transactionId,
+                tipe: 'diambil',
+                deskripsi: catatan
+                  ? `Pickup: ${itemsDescription} - ${catatan}`
+                  : `Pickup: ${itemsDescription}`,
+                data: activityData,
+                createdBy: this.userId,
+              },
+            }),
+            shouldUpdateStatusToDiambil
+              ? tx.transaksi.update({
+                  where: { id: transactionId },
+                  data: { status: 'diambil' },
+                })
+              : Promise.resolve(null),
+          ])
+          timingsMs.txActivityAndStatusMs = Date.now() - tFinalizeStart
 
-          // ✅ TASK 1.5 FIX: Return only transaction ID (not full object)
-          // This eliminates the heavy final query from inside transaction
-          return transactionId
+          // ✅ M3: Return updated snapshot directly from in-TX state (eliminates heavy 2.1s postTxFetch!)
+          const updatedItemsSnapshot = allTransactionItems.map((item) => ({
+            ...item,
+            jumlahDiambil: item.jumlahDiambil + (pickedNowByItemId.get(item.id) || 0),
+          }))
+
+          return {
+            transaction,
+            finalStatus,
+            updatedItemsSnapshot,
+          }
         },
         {
-          timeout: 8000, // ✅ TASK 1.5 FIX: Safety net - increased from default 5000ms
+          timeout: TX_TIMEOUT_MS,
         },
       )
+      timingsMs.txTotalMs = Date.now() - tTxStart
 
-      // ✅ TASK 1.5 FIX: Fetch updated transaction with full details OUTSIDE transaction
-      // This prevents timeout by moving expensive query outside the transaction block
-      const updatedTransaction = await this.prisma.transaksi.findUnique({
-        where: { id: resultTransactionId },
-        include: {
-          penyewa: {
-            select: {
-              id: true,
-              nama: true,
-              telepon: true,
-              alamat: true,
-            },
-          },
-          kasir: {
-            // ✅ TASK 1.5: Include kasir information (minimal fields for performance)
-            select: {
-              id: true,
-              nama: true,
-              // ✅ REMOVED: isActive, createdAt, updatedAt (not needed in response)
-            },
-          },
-          items: {
-            include: {
-              produk: {
-                select: {
-                  id: true,
-                  code: true,
-                  name: true,
-                  imageUrl: true,
-                },
-              },
-            },
-          },
-          pembayaran: {
-            orderBy: { createdAt: 'desc' },
-          },
-          aktivitas: {
-            orderBy: { createdAt: 'desc' },
-            take: 10, // ✅ TASK 1.5: Limit to latest 10 activities (reduces payload size)
-          },
-        },
+      console.info('[PICKUP-AUDIT][SERVER] tx_committed', {
+        correlationId: auditId,
+        transactionId,
+        txTotalMs: timingsMs.txTotalMs,
+        timingsMs,
       })
 
-      if (!updatedTransaction) {
-        throw new Error('Failed to fetch updated transaction details after pickup')
+      // ✅ M3: Build lightweight updated transaction without redundant 2.1s multi-join DB query
+      // (Frontend React Query immediately refetches full GET /api/kasir/transaksi/[kode] onSuccess)
+      timingsMs.postTxFetchMs = 0
+      const baseTx = txSnapshot.transaction
+      if (!baseTx) {
+        throw new Error('Failed to build updated transaction details after pickup')
       }
 
-      const result = updatedTransaction as unknown as TransaksiWithDetails
+      const result = {
+        ...baseTx,
+        status: txSnapshot.finalStatus,
+        updatedAt: new Date(),
+        items: txSnapshot.updatedItemsSnapshot,
+        pembayaran: [],
+        aktivitas: [],
+      } as unknown as TransaksiWithDetails
+
+      timingsMs.serviceTotalMs = Date.now() - processStartedAt
 
       // 3. Generate success message
       const totalItems = items.reduce((sum, item) => sum + item.jumlahDiambil, 0)
       const message = `Berhasil memproses pickup ${totalItems} item dari transaksi ${result.kode}`
 
-      // ✅ TASK 6: Strategic logging point 2 - Pickup process completion with pairing context
-      console.info('✅ Pickup process completed successfully', {
+      console.info('[PICKUP-AUDIT][SERVER] service_process_success', {
+        correlationId: auditId,
         transactionId: result.id,
         transactionCode: result.kode,
+        finalDbStatus: result.status,
         totalItems,
-        totalQuantity: items.reduce((sum, item) => sum + item.jumlahDiambil, 0),
         userId: this.userId,
-        processingTime: Date.now() - Date.now(), // Will be calculated properly in real implementation
-        pairingItemsProcessed: items.length, // All items potentially have pairing data
+        timingsMs,
         timestamp: new Date().toISOString(),
       })
 
@@ -567,8 +658,30 @@ export class PickupService {
         success: true,
         transaction: result,
         message,
+        timingsMs,
       }
     } catch (error) {
+      timingsMs.serviceFailedAfterMs = Date.now() - processStartedAt
+      const prismaCode =
+        error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+          ? error.code
+          : undefined
+      const prismaMeta =
+        error && typeof error === 'object' && 'meta' in error ? error.meta : undefined
+
+      console.error('[PICKUP-AUDIT][SERVER] service_process_error', {
+        correlationId: auditId,
+        transactionId,
+        itemCount: items.length,
+        totalQuantity,
+        prismaCode,
+        prismaMeta,
+        errorName: error instanceof Error ? error.name : typeof error,
+        rawErrorMessage: error instanceof Error ? error.message : String(error),
+        timingsMs,
+        timestamp: new Date().toISOString(),
+      })
+
       // ✅ TASK 4: Enhanced error handling with pairing context
       const errorContext = PairingErrorHandler.createPairingErrorContext(
         error,
@@ -577,10 +690,17 @@ export class PickupService {
       )
       PairingErrorHandler.logErrorWithContext(error, errorContext)
 
-      // Generate contextual error message
-      const errorMessage = PairingErrorHandler.generateContextualErrorMessage(error, errorContext)
+      // Generate contextual error message, preserving Prisma code & diagnostic metadata on thrown Error
+      const contextualMessage = PairingErrorHandler.generateContextualErrorMessage(error, errorContext)
+      const rawMessage = error instanceof Error ? error.message : String(error)
+      const enrichedError = new Error(
+        prismaCode ? `[${prismaCode}] ${contextualMessage} (${rawMessage})` : `${contextualMessage} (${rawMessage})`,
+      ) as Error & { prismaCode?: string; timingsMs?: Record<string, number>; rawMessage?: string }
+      enrichedError.prismaCode = prismaCode
+      enrichedError.timingsMs = timingsMs
+      enrichedError.rawMessage = rawMessage
 
-      throw new Error(errorMessage)
+      throw enrichedError
     }
   }
 

@@ -29,15 +29,17 @@ export interface BusinessRuleResult {
 
 export class PickupBusinessRules {
   /**
-   * Rule 1: Transaction must be in active status
+   * Rule 1: Transaction must be in a pickup-eligible status ('active', 'diambil' for partial pickup, or 'terlambat')
+   * ✅ S2 FIX: Synchronized with ActionButtonPanel & pickupUtils so partial pickup batch #2+ is never blocked
    */
   static validateTransactionStatus(context: ValidationContext): BusinessRuleResult {
-    if (context.transactionStatus !== 'active') {
+    const allowedStatuses = ['active', 'diambil', 'terlambat']
+    if (!allowedStatuses.includes(context.transactionStatus)) {
       return {
         valid: false,
         ruleCode: 'INVALID_TRANSACTION_STATUS',
         message: `Transaksi ${context.transactionCode} dengan status '${context.transactionStatus}' tidak dapat diproses pickup`,
-        severity: 'error'
+        severity: 'error',
       }
     }
 
@@ -45,7 +47,7 @@ export class PickupBusinessRules {
       valid: true,
       ruleCode: 'TRANSACTION_STATUS_VALID',
       message: 'Status transaksi valid untuk pickup',
-      severity: 'info'
+      severity: 'info',
     }
   }
 

@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import {
   Dialog,
   DialogContent,
@@ -12,9 +12,25 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
-import { CheckCircle, Package, AlertCircle, Minus, Plus, Loader2 } from 'lucide-react'
-import { usePickupProcess, usePickupValidation } from '../../hooks/usePickupProcess'
-import type { PickupItemRequest } from '../../hooks/usePickupProcess'
+import {
+  CheckCircle,
+  Package,
+  AlertCircle,
+  Minus,
+  Plus,
+  Loader2,
+  Copy,
+  Check,
+  ChevronDown,
+  ChevronRight,
+} from 'lucide-react'
+import {
+  usePickupProcess,
+  usePickupValidation,
+  getFriendlyPickupError,
+} from '../../hooks/usePickupProcess'
+import type { PickupItemRequest, PickupAuditDetails } from '../../hooks/usePickupProcess'
+import { KasirApiError } from '../../api'
 import type { TransactionDetail } from '../../types'
 import { PairingErrorHandler } from '../../lib/errors/pairingErrorHandler'
 import { PairingDisplayFormatter } from '../../lib/utils/pairingDisplayFormatter'
@@ -34,10 +50,34 @@ interface PickupItemState extends PickupItemRequest {
   kondisiAwal?: string | null // Add kondisiAwal for pairing info
 }
 
-// Helper function for enhanced error handling with pairing context
-function getEnhancedErrorMessage(error: unknown): string {
-  // Use PairingErrorHandler for contextual error messages
-  return PairingErrorHandler.generateContextualErrorMessage(error)
+function extractDiagnosticInfo(error: unknown): {
+  code: string
+  httpStatus?: number
+  correlationId?: string
+  durationMs?: number
+  prismaCode?: string
+  rawMessage: string
+  timingsMs?: Record<string, number>
+  rawResponsePreview?: string
+} {
+  if (error instanceof KasirApiError) {
+    const details = (error.details || {}) as Partial<PickupAuditDetails>
+    return {
+      code: error.code,
+      httpStatus: details.httpStatus,
+      correlationId: details.correlationId,
+      durationMs: details.durationMs,
+      prismaCode: details.prismaCode,
+      rawMessage: details.rawErrorMessage || error.message,
+      timingsMs: details.timingsMs,
+      rawResponsePreview: details.rawResponsePreview,
+    }
+  }
+
+  return {
+    code: error instanceof Error ? error.name : 'UNKNOWN_ERROR',
+    rawMessage: error instanceof Error ? error.message : String(error),
+  }
 }
 
 function getErrorActionButtons(
@@ -99,6 +139,19 @@ export function PickupModal({ isOpen, onClose, transaction }: PickupModalProps) 
   const [showConfirmation, setShowConfirmation] = useState(false)
   const [pickupNote, setPickupNote] = useState('')
   const [isSyncingCache, setIsSyncingCache] = useState(false)
+  const [validationErrors, setValidationErrors] = useState<string[]>([])
+  const [copiedErrorLog, setCopiedErrorLog] = useState(false)
+  const [showTechDetails, setShowTechDetails] = useState(false)
+  const [lastSuccessSummary, setLastSuccessSummary] = useState<{
+    totalQuantity: number
+    description: string
+    completedAt: string
+    note: string
+  } | null>(null)
+
+  // ✅ S1 + M2: Anti-double-click guard & one-shot success timer guard (eliminates infinite onClose loop!)
+  const isSubmittingRef = useRef(false)
+  const hasHandledSuccessRef = useRef(false)
 
   const {
     mutate: processPickup,
@@ -118,32 +171,47 @@ export function PickupModal({ isOpen, onClose, transaction }: PickupModalProps) 
       return
     }
 
+    isSubmittingRef.current = false
+    hasHandledSuccessRef.current = false
     setShowSuccess(false)
     setShowConfirmation(false)
     setPickupItems([])
     setPickupNote('') // Reset note when modal closes (RPK-48)
     setIsSyncingCache(false)
-    // ✅ REMOVED: reset() call to prevent unnecessary cache invalidation
+    setValidationErrors([])
+    setCopiedErrorLog(false)
+    setShowTechDetails(false)
+    setLastSuccessSummary(null)
+    // ✅ M2 FIX: Reset mutation state when modal closes so isSuccess never re-triggers infinite onClose loop!
+    reset()
     onClose()
-  }, [isSyncingCache, onClose])
+  }, [isSyncingCache, onClose, reset])
 
-  // ✅ SIMPLIFIED: Single useEffect for success handling
-  // Handle successful pickup with coordinated timing
+  // ✅ M1 FIX: Always clear syncing overlay & double-click lock when an error occurs
   useEffect(() => {
-    if (isSuccess && !isPending) {
-      // Immediately stop syncing and show success
+    if (error && !isPending) {
+      isSubmittingRef.current = false
       setIsSyncingCache(false)
-      setShowSuccess(true)
-
-      // ✅ SIMPLE FIX: Increase delay to 4s to allow cache sync to complete
-      // This ensures the detail page shows updated data immediately after modal closes
-      const closeTimer = setTimeout(() => {
-        handleClose()
-      }, 4000) // Changed from 1500 to 4000
-
-      return () => clearTimeout(closeTimer)
     }
-  }, [isSuccess, isPending, handleClose])
+  }, [error, isPending])
+
+  // ✅ M2 FIX: Guarded one-shot success handler — only fires when modal is actually open & once per pickup
+  useEffect(() => {
+    if (!isOpen || !isSuccess || isPending || hasHandledSuccessRef.current) {
+      return
+    }
+
+    hasHandledSuccessRef.current = true
+    isSubmittingRef.current = false
+    setIsSyncingCache(false)
+    setShowSuccess(true)
+
+    const closeTimer = setTimeout(() => {
+      handleClose()
+    }, 3500)
+
+    return () => clearTimeout(closeTimer)
+  }, [isOpen, isSuccess, isPending, handleClose])
 
   // Initialize pickup items from transaction data with pairing information
   useEffect(() => {
@@ -171,6 +239,32 @@ export function PickupModal({ isOpen, onClose, transaction }: PickupModalProps) 
 
       if (isEffectActive) {
         setPickupItems(items)
+        setValidationErrors([])
+
+        // ✅ M3: Client audit log — modal opened with full item snapshot
+        const pairedSarungCount = items.filter((it) => {
+          try {
+            return Boolean(it.kondisiAwal && JSON.parse(it.kondisiAwal).isPairedSarung)
+          } catch {
+            return false
+          }
+        }).length
+
+        console.info('[PICKUP-AUDIT][CLIENT] modal_opened', {
+          transactionCode: transaction.transactionCode,
+          transactionStatus: transaction.status,
+          totalRows: items.length,
+          pairedSarungRows: pairedSarungCount,
+          totalRemainingQty: items.reduce((sum, it) => sum + it.remainingQuantity, 0),
+          itemsSummary: items.map((it) => ({
+            id: it.id,
+            name: it.productName,
+            total: it.totalQuantity,
+            picked: it.alreadyPickedUp,
+            remaining: it.remainingQuantity,
+          })),
+          timestamp: new Date().toISOString(),
+        })
       }
     }
 
@@ -205,10 +299,21 @@ export function PickupModal({ isOpen, onClose, transaction }: PickupModalProps) 
   }
 
   const handleSelectAll = () => {
-    setPickupItems((items) => items.map((item) => ({ ...item, jumlahDiambil: item.maxPickup })))
+    setValidationErrors([])
+    setPickupItems((items) => {
+      const next = items.map((item) => ({ ...item, jumlahDiambil: item.maxPickup }))
+      console.info('[PICKUP-AUDIT][CLIENT] select_all_clicked', {
+        transactionCode: transaction.transactionCode,
+        selectedRowCount: next.filter((i) => i.jumlahDiambil > 0).length,
+        totalSelectedQty: next.reduce((sum, i) => sum + i.jumlahDiambil, 0),
+        timestamp: new Date().toISOString(),
+      })
+      return next
+    })
   }
 
   const handleClearAll = () => {
+    setValidationErrors([])
     setPickupItems((items) => items.map((item) => ({ ...item, jumlahDiambil: 0 })))
   }
 
@@ -233,27 +338,214 @@ export function PickupModal({ isOpen, onClose, transaction }: PickupModalProps) 
 
     const validation = validatePickupItems(selectedItems, mockTransactionItems)
 
+    console.info('[PICKUP-AUDIT][CLIENT] frontend_validation', {
+      transactionCode: transaction.transactionCode,
+      selectedRowCount: selectedItems.length,
+      totalSelectedQty: getTotalSelectedQuantity(),
+      valid: validation.valid,
+      errors: validation.errors,
+      timestamp: new Date().toISOString(),
+    })
+
     if (!validation.valid) {
-      // Show validation errors (could use toast or alert)
-      console.error('Validation errors:', validation.errors)
+      // ✅ M1 FIX: Surface frontend validation errors in UI (never silent)
+      setValidationErrors(validation.errors)
+      console.error('[PICKUP-AUDIT][CLIENT] frontend_validation_blocked', {
+        transactionCode: transaction.transactionCode,
+        errors: validation.errors,
+      })
       return
     }
 
+    setValidationErrors([])
+    reset()
     setShowConfirmation(true)
   }
 
   const handleConfirmPickup = () => {
+    // ✅ S1: Prevent rapid double-click duplicate submissions
+    if (isSubmittingRef.current || isPending || isSyncingCache) {
+      return
+    }
+
     const selectedItems = getSelectedItems()
+    if (selectedItems.length === 0) {
+      return
+    }
 
-    setIsSyncingCache(true)
-
-    processPickup({
+    const totalQty = selectedItems.reduce((sum, i) => sum + i.jumlahDiambil, 0)
+    const trimmedNote = pickupNote.trim()
+    const payload = {
       items: selectedItems.map((item) => ({
         id: item.id,
         jumlahDiambil: item.jumlahDiambil,
       })),
-      catatan: pickupNote.trim() || undefined, // Include note if not empty (RPK-48)
+      catatan: trimmedNote || undefined, // Include note if not empty (RPK-48)
+    }
+
+    // ✅ M2 FIX: Capture success summary snapshot BEFORE refetch resets pickupItems to 0
+    setLastSuccessSummary({
+      totalQuantity: totalQty,
+      description: PairingDisplayFormatter.generatePickupDescription(
+        selectedItems.map((item) => ({
+          jasName: item.productName,
+          kondisiAwal: item.kondisiAwal || null,
+          quantity: item.jumlahDiambil,
+        })),
+      ),
+      completedAt: new Date().toLocaleString('id-ID'),
+      note: trimmedNote,
     })
+
+    console.info('[PICKUP-AUDIT][CLIENT] confirm_pickup_clicked', {
+      transactionCode: transaction.transactionCode,
+      itemCount: payload.items.length,
+      totalQuantity: totalQty,
+      hasCatatan: Boolean(payload.catatan),
+      timestamp: new Date().toISOString(),
+    })
+
+    isSubmittingRef.current = true
+    hasHandledSuccessRef.current = false
+    setCopiedErrorLog(false)
+    setShowTechDetails(false)
+    setIsSyncingCache(true)
+
+    processPickup(payload, {
+      onError: () => {
+        isSubmittingRef.current = false
+        setIsSyncingCache(false)
+      },
+      onSettled: () => {
+        isSubmittingRef.current = false
+      },
+    })
+  }
+
+  // ✅ M1: Non-IT friendly error banner + collapsible technical details for Admin/IT
+  const renderErrorBanner = () => {
+    if (!error) return null
+    const friendly = getFriendlyPickupError(error)
+    const diag = extractDiagnosticInfo(error)
+    const diagnosticPayload = JSON.stringify(
+      {
+        transactionCode: transaction.transactionCode,
+        transactionStatus: transaction.status,
+        selectedItemsCount: getSelectedItems().length,
+        totalSelectedQty: getTotalSelectedQuantity(),
+        ...diag,
+        timestamp: new Date().toISOString(),
+      },
+      null,
+      2,
+    )
+
+    const handleCopyDiagnostic = async () => {
+      try {
+        await navigator.clipboard.writeText(diagnosticPayload)
+        setCopiedErrorLog(true)
+        setTimeout(() => setCopiedErrorLog(false), 2500)
+      } catch (copyErr) {
+        console.warn('[PICKUP-AUDIT][CLIENT] copy_diagnostic_failed', copyErr)
+      }
+    }
+
+    return (
+      <div className="bg-red-50 border border-red-300 rounded-lg p-4 mb-4">
+        <div className="flex items-start gap-3">
+          <AlertCircle className="h-5 w-5 text-red-600 mt-0.5 flex-shrink-0" />
+          <div className="flex-1 min-w-0">
+            {/* Non-IT Primary Message: What happened + Data safety + Action hint */}
+            <div className="font-semibold text-red-900 mb-1">{friendly.title}</div>
+            <div className="text-sm text-red-800 mb-1.5 break-words">{friendly.message}</div>
+            <div className="text-xs text-red-700 bg-red-100/70 rounded px-2.5 py-1.5 mb-3">
+              <span className="font-semibold">Langkah selanjutnya:</span> {friendly.actionHint}
+            </div>
+
+            {/* Primary Action Buttons */}
+            <div className="flex flex-wrap gap-2 mb-2.5">
+              {getErrorActionButtons(
+                error,
+                () => reset(),
+                () => window.location.reload(),
+                () => {
+                  reset()
+                  setShowConfirmation(false)
+                },
+              )}
+              <Button
+                key="copy-diag"
+                size="sm"
+                variant="outline"
+                onClick={handleCopyDiagnostic}
+                className="text-gray-700 border-gray-300 hover:bg-gray-100"
+              >
+                {copiedErrorLog ? (
+                  <>
+                    <Check className="h-3 w-3 mr-1 text-green-600" />
+                    Laporan Tersalin
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3 mr-1" />
+                    Salin Laporan Error
+                  </>
+                )}
+              </Button>
+            </div>
+
+            {/* Collapsible Technical Details (hidden by default for Non-IT clarity) */}
+            <button
+              type="button"
+              onClick={() => setShowTechDetails((prev) => !prev)}
+              className="inline-flex items-center gap-1 text-xs text-red-700 hover:text-red-900 underline-offset-2 hover:underline"
+            >
+              {showTechDetails ? (
+                <ChevronDown className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5" />
+              )}
+              <span>Lihat Detail Teknis (untuk Admin/IT)</span>
+            </button>
+
+            {showTechDetails && (
+              <div className="mt-2 bg-white/90 border border-red-200 rounded p-2.5 text-xs text-red-900 font-mono space-y-1 overflow-x-auto">
+                <div>
+                  <span className="font-semibold">Code:</span> {diag.code}
+                  {diag.httpStatus ? ` (HTTP ${diag.httpStatus})` : ''}
+                  {diag.prismaCode ? ` • Prisma: ${diag.prismaCode}` : ''}
+                </div>
+                {diag.correlationId && (
+                  <div>
+                    <span className="font-semibold">Correlation ID:</span> {diag.correlationId}
+                  </div>
+                )}
+                {typeof diag.durationMs === 'number' && (
+                  <div>
+                    <span className="font-semibold">Durasi:</span> {diag.durationMs}ms
+                  </div>
+                )}
+                {diag.timingsMs && (
+                  <div className="break-all">
+                    <span className="font-semibold">Timings (ms):</span>{' '}
+                    {JSON.stringify(diag.timingsMs)}
+                  </div>
+                )}
+                <div className="break-words text-red-700">
+                  <span className="font-semibold">Detail:</span> {diag.rawMessage}
+                </div>
+                {diag.rawResponsePreview && (
+                  <div className="break-all text-red-700">
+                    <span className="font-semibold">Response Preview:</span>{' '}
+                    {diag.rawResponsePreview}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    )
   }
 
   // Loading overlay component
@@ -267,8 +559,12 @@ export function PickupModal({ isOpen, onClose, transaction }: PickupModalProps) 
     </div>
   )
 
-  // Success state
-  if (showSuccess || (isSuccess && data)) {
+  // Success state (M2: uses captured lastSuccessSummary so Total Item never drops to 0 after refetch!)
+  if (isOpen && (showSuccess || (isSuccess && data))) {
+    const displayedTotalQty = lastSuccessSummary?.totalQuantity ?? getTotalSelectedQuantity()
+    const displayedNote = lastSuccessSummary?.note ?? pickupNote.trim()
+    const displayedTime = lastSuccessSummary?.completedAt ?? new Date().toLocaleString('id-ID')
+
     return (
       <Dialog open={isOpen} onOpenChange={isSyncingCache ? undefined : handleClose}>
         <DialogContent className="sm:max-w-md">
@@ -279,14 +575,7 @@ export function PickupModal({ isOpen, onClose, transaction }: PickupModalProps) 
             <CheckCircle className="h-16 w-16 text-green-500 mx-auto mb-4" />
             <h3 className="text-lg font-semibold text-gray-900 mb-2">Pickup Berhasil!</h3>
             <p className="text-sm text-gray-600 mb-4">
-              {data?.message ||
-                PairingDisplayFormatter.generatePickupDescription(
-                  getSelectedItems().map((item) => ({
-                    jasName: item.productName,
-                    kondisiAwal: item.kondisiAwal || null,
-                    quantity: item.jumlahDiambil,
-                  })),
-                )}
+              {data?.message || lastSuccessSummary?.description || 'Pengambilan barang berhasil dicatat.'}
             </p>
 
             {/* Cache sync status indicator */}
@@ -306,17 +595,17 @@ export function PickupModal({ isOpen, onClose, transaction }: PickupModalProps) 
                 </div>
                 <div className="flex justify-between mt-1">
                   <span className="text-gray-600">Total Item:</span>
-                  <span className="font-medium">{getTotalSelectedQuantity()} item</span>
+                  <span className="font-medium">{displayedTotalQty} item</span>
                 </div>
                 <div className="flex justify-between mt-1">
                   <span className="text-gray-600">Waktu:</span>
-                  <span className="font-medium">{new Date().toLocaleString('id-ID')}</span>
+                  <span className="font-medium">{displayedTime}</span>
                 </div>
-                {pickupNote.trim() && (
+                {displayedNote && (
                   <div className="mt-2 pt-2 border-t border-green-300">
                     <div className="text-sm text-gray-600 mb-1">Catatan:</div>
                     <div className="text-sm font-medium text-gray-800 bg-green-25 p-2 rounded">
-                      {pickupNote.trim()}
+                      {displayedNote}
                     </div>
                   </div>
                 )}
@@ -352,8 +641,8 @@ export function PickupModal({ isOpen, onClose, transaction }: PickupModalProps) 
     const selectedItems = getSelectedItems()
 
     return (
-      <Dialog open={isOpen} onOpenChange={() => setShowConfirmation(false)}>
-        <DialogContent className="sm:max-w-md">
+      <Dialog open={isOpen} onOpenChange={() => !isPending && setShowConfirmation(false)}>
+        <DialogContent className="sm:max-w-md max-h-[85vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <Package className="h-5 w-5 text-orange-600" />
@@ -363,6 +652,9 @@ export function PickupModal({ isOpen, onClose, transaction }: PickupModalProps) 
           </DialogHeader>
 
           <div className="py-4">
+            {/* ✅ M1 FIX: Display API/network/timeout error right on the Confirmation screen */}
+            {renderErrorBanner()}
+
             <div className="bg-orange-50 border border-orange-200 rounded-lg p-4 mb-4">
               <h4 className="font-medium text-orange-900 mb-3">Detail Pickup</h4>
               <div className="space-y-2 text-sm">
@@ -432,10 +724,10 @@ export function PickupModal({ isOpen, onClose, transaction }: PickupModalProps) 
               </Button>
               <Button
                 onClick={handleConfirmPickup}
-                disabled={isPending}
-                className="flex-1 bg-green-600 hover:bg-green-700"
+                disabled={isPending || isSyncingCache}
+                className="flex-1 bg-green-600 hover:bg-green-700 disabled:opacity-50"
               >
-                {isPending ? 'Memproses...' : 'Konfirmasi Pickup'}
+                {isPending || isSyncingCache ? 'Memproses...' : 'Konfirmasi Pickup'}
               </Button>
             </div>
           </div>
@@ -488,28 +780,25 @@ export function PickupModal({ isOpen, onClose, transaction }: PickupModalProps) 
             </div>
           </div>
 
-          {/* Enhanced Error Display with Pairing Context */}
-          {error && (
-            <div className="bg-red-50 border border-red-200 rounded-lg p-4 mb-4">
+          {/* Frontend Validation Errors (never silent) */}
+          {validationErrors.length > 0 && (
+            <div className="bg-amber-50 border border-amber-300 rounded-lg p-4 mb-4">
               <div className="flex items-start gap-3">
-                <AlertCircle className="h-5 w-5 text-red-500 mt-0.5 flex-shrink-0" />
+                <AlertCircle className="h-5 w-5 text-amber-600 mt-0.5 flex-shrink-0" />
                 <div className="flex-1">
-                  <div className="font-semibold text-red-900 mb-2">Terjadi Kesalahan</div>
-                  <div className="text-sm text-red-800 mb-3">{getEnhancedErrorMessage(error)}</div>
-
-                  {/* Error-specific actions using PairingErrorHandler */}
-                  <div className="flex flex-wrap gap-2">
-                    {getErrorActionButtons(
-                      error,
-                      () => reset(),
-                      () => window.location.reload(),
-                      () => setShowConfirmation(false),
-                    )}
-                  </div>
+                  <div className="font-semibold text-amber-900 mb-1">Validasi Pickup Gagal</div>
+                  <ul className="list-disc list-inside text-sm text-amber-800 space-y-1">
+                    {validationErrors.map((errMsg, idx) => (
+                      <li key={idx}>{errMsg}</li>
+                    ))}
+                  </ul>
                 </div>
               </div>
             </div>
           )}
+
+          {/* Enhanced Error Display with Pairing & Diagnostic Context */}
+          {renderErrorBanner()}
 
           {/* Item Selection List with Pairing Display */}
           <div className="space-y-3 mb-6">
@@ -597,6 +886,14 @@ export function PickupModal({ isOpen, onClose, transaction }: PickupModalProps) 
               )
             })}
           </div>
+
+          {/* S3: Inline helper for Non-IT cashier when no item selected yet */}
+          {getTotalSelectedQuantity() === 0 && pickupItems.some((i) => i.remainingQuantity > 0) && (
+            <p className="text-xs text-gray-500 text-center mb-3">
+              Pilih minimal 1 barang (atau klik <span className="font-medium">Select All</span>)
+              untuk melanjutkan pengambilan.
+            </p>
+          )}
 
           {/* Action Buttons */}
           <div className="flex gap-3">

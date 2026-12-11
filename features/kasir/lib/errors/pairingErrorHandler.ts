@@ -70,28 +70,41 @@ export class PairingErrorHandler {
 
   /**
    * Internal method to determine error type (extracted to avoid logging duplication)
+   * ✅ M3 FIX: Check DATABASE_ERROR (Prisma P2028/timeout/transaction closed) BEFORE DATA_FORMAT_ERROR,
+   * and use word boundaries so "information" never falsely matches "format".
    */
   private static determineErrorType(message: string): ErrorType {
-    if (message.includes('json') || message.includes('parsing') || message.includes('format')) {
+    if (
+      message.includes('p2028') ||
+      message.includes('p2024') ||
+      message.includes('p2034') ||
+      message.includes('25p02') ||
+      message.includes('transaction not found') ||
+      message.includes('transaction already closed') ||
+      message.includes('expired transaction') ||
+      message.includes('database') ||
+      message.includes('connection') ||
+      message.includes('timeout')
+    ) {
+      return ErrorType.DATABASE_ERROR
+    }
+
+    if (/\b(json|parsing|format)\b/.test(message)) {
       return ErrorType.DATA_FORMAT_ERROR
     }
-    
+
     if (message.includes('stock') || message.includes('inventory') || message.includes('quantity')) {
       return ErrorType.STOCK_MANAGEMENT_ERROR
     }
-    
+
     if (message.includes('filter') || message.includes('availability') || message.includes('pickup')) {
       return ErrorType.ITEM_FILTERING_ERROR
     }
-    
+
     if (message.includes('pairing') || message.includes('linkedsarung') || message.includes('sarung')) {
       return ErrorType.PAIRING_LOGIC_ERROR
     }
-    
-    if (message.includes('database') || message.includes('connection') || message.includes('timeout')) {
-      return ErrorType.DATABASE_ERROR
-    }
-    
+
     return ErrorType.VALIDATION_ERROR
   }
 
@@ -126,11 +139,18 @@ export class PairingErrorHandler {
         return 'Terjadi masalah dengan data pairing jas-sarung. Silakan periksa konfigurasi pairing atau hubungi administrator untuk bantuan.'
 
       case ErrorType.DATABASE_ERROR:
+        if (
+          message.includes('p2028') ||
+          message.includes('transaction not found') ||
+          message.includes('transaction already closed') ||
+          message.includes('expired transaction') ||
+          message.includes('transaction') ||
+          message.includes('rollback')
+        ) {
+          return 'Operasi pickup memakan waktu terlalu lama (database timeout). Silakan coba lagi atau kurangi jumlah item per batch.'
+        }
         if (message.includes('timeout') || message.includes('connection')) {
           return 'Koneksi database bermasalah. Silakan tunggu beberapa saat dan coba lagi.'
-        }
-        if (message.includes('transaction') || message.includes('rollback')) {
-          return 'Operasi pickup memakan waktu terlalu lama. Silakan coba lagi dengan jumlah item yang lebih sedikit.'
         }
         return 'Terjadi masalah database. Silakan coba lagi atau hubungi administrator.'
 

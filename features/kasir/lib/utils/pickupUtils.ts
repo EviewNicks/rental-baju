@@ -35,11 +35,11 @@ export function calculateTransactionPickupStatus(transaction: TransactionDetail)
 
 /**
  * Check if pickup is available for a transaction
- * FIXED: Allow pickup for both 'active' and 'terlambat' status
+ * ✅ S2 FIX: Allow pickup for 'active', 'diambil' (ongoing partial pickup), and 'terlambat' when remaining items > 0
  */
 export function isPickupAvailable(transaction: TransactionDetail): boolean {
-  // Pickup is available if transaction is active or overdue and has remaining items
-  if (transaction.status !== 'active' && transaction.status !== 'terlambat') {
+  const allowedStatuses = ['active', 'diambil', 'terlambat']
+  if (!allowedStatuses.includes(transaction.status)) {
     return false
   }
 

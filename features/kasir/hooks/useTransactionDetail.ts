@@ -228,16 +228,6 @@ async function transformApiToUI(apiData: TransaksiResponse): Promise<Transaction
 
   const items = Array.isArray(rawItems) ? rawItems : []
 
-  // Enhanced logging for debugging pickup issues
-  console.info('🔄 Transform Data Debug:', {
-    transactionCode: apiData.kode,
-    hasFullItems: !!(apiData as unknown as Record<string, unknown>).fullItems,
-    hasItems: !!apiData.items,
-    itemsCount: items.length,
-    sourceField: (apiData as unknown as Record<string, unknown>).fullItems ? 'fullItems' : 'items',
-    itemsWithPickup: items.filter((item) => (item.jumlahDiambil || 0) > 0).length,
-  })
-
   // Validation: Ensure penyewa data is valid
   if (!apiData.penyewa) {
     throw new Error(`Invalid API response: Missing penyewa data for transaction ${apiData.kode}`)
